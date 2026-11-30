@@ -26,7 +26,7 @@
 
 1. 写入 `Plugin\VmafxBridge.3fui.dll`；
 2. 如存在旧的 `Plugin\VmafxBridge` 目录，改名为 `VmafxBridge.legacy-时间` 保留；
-3. 尝试清理自身。Windows 短暂占用文件时会保留隐藏临时文件，并在下次登录时清理。
+3. 尝试清理自身。它会启动一次性临时 PowerShell 清理脚本重试删除；不写注册表。Windows 仍占用文件时保留隐藏临时文件，可手动删除，不影响插件。
 
 安装器是未签名 exe，Windows SmartScreen 可能提示；不放心可以直接用单文件 DLL 手动安装。
 

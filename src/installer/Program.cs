@@ -2,7 +2,6 @@
 using System.Reflection;
 using System.Text;
 using System.Windows.Forms;
-using Microsoft.Win32;
 
 internal static class Program
 {
@@ -69,7 +68,7 @@ internal static class Program
                 MessageBox.Show(
                     "VMAFx 插件安装完成。" + Environment.NewLine + Environment.NewLine +
                     "已写入：" + Environment.NewLine + targetFile + legacyNote + Environment.NewLine + Environment.NewLine +
-                    "安装器关闭后会自动删除自身。",
+                    "安装器关闭后会清理自身；不写注册表。",
                     "VMAFx 插件安装器",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
@@ -96,7 +95,6 @@ internal static class Program
                     }
                     try { File.SetAttributes(retired, FileAttributes.Hidden); } catch { }
                     cleanupTarget = retired;
-                    RegisterCleanupOnNextLogon(retired);
                     Log("retired=" + retired);
                 }
                 catch (Exception ex)
@@ -158,35 +156,97 @@ internal static class Program
         }
     }
 
-    private static void RegisterCleanupOnNextLogon(string path)
-    {
-        try
-        {
-            using var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\RunOnce");
-            key?.SetValue("VmafxBridgeInstallerCleanup",
-                "cmd /c attrib -h \"" + path + "\" & del /f /q \"" + path + "\"");
-        }
-        catch
-        {
-            // 只登录清理是兜底，不成功不影响安装。
-        }
-    }
-
     private static void ScheduleDelete(string path)
     {
+        if (string.IsNullOrEmpty(path)) return;
+
+        // 优先用临时 PowerShell 脚本重试删除；不写注册表，也不依赖登录。
+        if (TrySchedulePowerShellCleanup(path)) return;
+
+        // PowerShell 不可用时退回 cmd；仍然只清理这一次的隐藏临时文件。
+        ScheduleCmdDelete(path);
+    }
+
+    private static bool TrySchedulePowerShellCleanup(string path)
+    {
+        var directories = new[]
+        {
+            Path.GetTempPath(),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+        };
+        var powershell = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.System),
+            @"WindowsPowerShell\v1.0\powershell.exe");
+        if (!File.Exists(powershell)) powershell = "powershell.exe";
+
+        foreach (var directory in directories.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            string script = null;
+            try
+            {
+                if (string.IsNullOrWhiteSpace(directory)) continue;
+                Directory.CreateDirectory(directory);
+                script = Path.Combine(directory,
+                    "VmafxBridge-cleanup-" + Guid.NewGuid().ToString("N") + ".ps1");
+                File.WriteAllText(script, CleanupScript, new UTF8Encoding(true));
+                try { File.SetAttributes(script, FileAttributes.Hidden); } catch { }
+
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = powershell,
+                    Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
+                                script + "\" -Target \"" + path + "\"",
+                    UseShellExecute = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                var child = Process.Start(startInfo);
+                Log("cleanup helper pid=" + (child is null ? "null" : child.Id.ToString()));
+                Log("cleanup helper=" + script);
+                Log("cleanup target=" + path);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log("powershell cleanup unavailable in " + directory + ": " + ex.Message);
+                try
+                {
+                    if (!string.IsNullOrEmpty(script) && File.Exists(script)) File.Delete(script);
+                }
+                catch
+                {
+                }
+            }
+        }
+        return false;
+    }
+
+    private const string CleanupScript = """
+param([Parameter(Mandatory=$true)][string]$Target)
+for ($i = 0; $i -lt 60; $i++) {
+    try {
+        if (Test-Path -LiteralPath $Target) {
+            try { (Get-Item -LiteralPath $Target -Force).Attributes = [System.IO.FileAttributes]::Normal } catch {}
+            Remove-Item -LiteralPath $Target -Force -ErrorAction Stop
+        }
+        break
+    } catch {
+        Start-Sleep -Milliseconds 500
+    }
+}
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+""";
+
+    private static void ScheduleCmdDelete(string path)
+    {
         try
         {
-            if (string.IsNullOrEmpty(path)) return;
-
             var logPath = Environment.GetEnvironmentVariable("VMAFX_INSTALLER_LOG");
             var redirect = string.IsNullOrEmpty(logPath) ? "" : " >> \"" + logPath + "\" 2>&1";
             var command = "ping 127.0.0.1 -n 5 >nul & echo cleanup-start" + redirect +
                           " & attrib +h \"" + path + "\"" + redirect +
                           " & del /f /q /a:h \"" + path + "\"" + redirect +
-                          " & echo del-error=%errorlevel%" + redirect +
                           " & echo cleanup-done" + redirect;
-            Log("cleanup target=" + path);
-            Log("cleanup=" + command);
+            Log("cmd cleanup=" + command);
             var startInfo = new ProcessStartInfo
             {
                 FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe",
@@ -194,19 +254,12 @@ internal static class Program
                 UseShellExecute = true,
                 WindowStyle = ProcessWindowStyle.Hidden
             };
-            try
-            {
-                var child = Process.Start(startInfo);
-                Log("cleanup pid=" + (child is null ? "null" : child.Id.ToString()));
-            }
-            catch (Exception ex)
-            {
-                Log("cleanup exception=" + ex);
-            }
+            var child = Process.Start(startInfo);
+            Log("cmd cleanup pid=" + (child is null ? "null" : child.Id.ToString()));
         }
-        catch
+        catch (Exception ex)
         {
-            // 自删除失败不影响插件安装结果。
+            Log("cmd cleanup exception: " + ex);
         }
     }
 }
