@@ -21,6 +21,12 @@ installer-test/
 installer-final-test/
 installer-gui-test/
 
+# Root-level GUI evidence and scratch captures (docs/ keeps the curated ones)
+/*.png
+/*-out.txt
+/*-err.txt
+/installer-*.txt
+
 # OS
 Thumbs.db
 .DS_Store

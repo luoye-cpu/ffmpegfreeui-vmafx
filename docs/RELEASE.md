@@ -1,71 +1,37 @@
-# 发布检查清单
+# 0.2.0 — VMAFx 零拷贝 CUDA
 
-公开发布前逐项确认；不要把发布二进制提交进 Git。
+日期：2026-12-01
 
-## 1. 版本和兼容性
+## 新增
 
-- [ ] 插件版本独立于宿主版本，例如 `v0.1.0`，兼容性写 `FFmpegFreeUI 6.6.5`。
-- [ ] README 写明 Windows x64、.NET 11、`Plugin\VmafxBridge.3fui.dll` 路径。
-- [ ] 记录 LakeUI commit（本仓库使用 `6a1d806a1bcb5cfd99ace5b8450b42cf077b7823`）。
-- [ ] 记录 VMAFx 和 VMAF 的精确 commit / tag。
+- `vmafx-score-cuda-zc.exe`：FFmpeg CUDA 硬解 → VMAFx 设备帧零拷贝导入，不再经 stdout 回传 CPU 帧。
+- 有界 `max_in_flight` 帧保活：显存不随片长线性增长，VMAFx 仍能在多次 submit 之间安全读取 surface。
+- 插件 `VMAFx GPU` 下拉框：自动 / CUDA / CPU；自动优先零拷贝，再回退旧 CUDA，最后 CPU。
+- `cuda-info` 改为检测 VMAFx CUDA 设备，输出 `zerocopy` 与设备名。
+- 10-bit SDR P010 零拷贝。
+- HDR-VMAF 自动主机路径：HDR 的 `conversion_target` 需要主机帧，插件明确提示并使用 zimg 主机评分，不再尝试零拷贝。
+- 运行时统一带 zimg + MinGW 运行库；HDR 8/10-bit、raw、trim、scale、尺寸不一致、奇数尺寸、位深不匹配均可回退 pipe。
+- 奇数 4:2:0 的 chroma 按 ceil 计算，修复奇数尺寸回退时的越界崩溃。
+- 一站式安装器重新构建，安装后 DLL 与 `artifacts/plugin` SHA256 一致。
 
-## 2. 构建
+## 移除
 
-```powershell
-# 先用实际评分器目录生成运行时 zip
-./build.ps1 -LakeUIProject "C:\path\to\LakeUI\LakeUI\LakeUI.vbproj" `
-  -ScorerDir "C:\path\to\vmafx-runtime"
+- 全帧 `keep_alive` 克隆。
+- `vmafx_frame_release_fence` + 每次 submit 后等待（会死锁）。
+- 插件临时诊断日志 `vmafx-entry.log` 写入；入口异常改走 `Debug.WriteLine`。
 
-# 再生成插件和安装器
-./build.ps1 -LakeUIProject "C:\path\to\LakeUI\LakeUI\LakeUI.vbproj"
-```
+## 验证
 
-确认：
+- 30 帧 1080p V1 3H 零拷贝：`64.044062`，与 CPU/旧 CUDA 一致。
+- 300 帧 1080p V1 3H 零拷贝：`64.043291`，与 CPU 一致；5.69 s vs CPU 13.54 s。
+- 10-bit SDR V1 3H：零拷贝与 CPU 一致。
+- HDR-VMAF 10-bit 主机 zimg：`12.84`，与 CPU 一致。
+- 真实 FFmpegFreeUI 6.6.5 GUI：V1 3H、GPU 自动，提示“VMAFx 零拷贝 CUDA 评测完成”。
 
-- [ ] `artifacts/plugin/VmafxBridge.3fui.dll` 可加载；
-- [ ] 安装器能写入 `Plugin\VmafxBridge.3fui.dll`；
-- [ ] 旧 `Plugin\VmafxBridge` 目录改名逻辑正常；
-- [ ] 安装器退出后原路径消失，且没有写 `HKCU\...\RunOnce`；
-- [ ] 临时文件被占用时只剩隐藏 `.old`，可手动删除。
+## 产物
 
-## 3. 实机验收
+- `artifacts/plugin/VmafxBridge.3fui.dll`
+- `artifacts/installer/VmafxBridge-Installer.exe`
+- `artifacts/VmafxBridge-runtime.zip`
 
-- [ ] 干净的 Windows 10/11 x64，未安装 VMAFx 开发环境。
-- [ ] FFmpegFreeUI 6.6.5 正常启动并出现“VMAFx 评测”标签。
-- [ ] SDR 30 帧评分与基准一致（记录参考/压缩片和 mean）。
-- [ ] HDR 模型 + PQ 预设能出分；记录容器 transfer 标记。
-- [ ] ffmpeg 路径由宿主设置提供，或放在插件/宿主目录；不依赖开发机路径。
-- [ ] 无管理员权限运行安装器。
-
-## 4. 发布资产
-
-建议 Release 附件：
-
-```text
-VmafxBridge-Installer-<version>.exe
-VmafxBridge-<version>-single.zip
-VmafxBridge-<version>-full.zip
-VmafxBridge-runtime-<version>.zip
-SHA256SUMS.txt
-THIRD-PARTY-NOTICES.md
-LICENSES/（或打包进 single/full zip）
-SOURCE.md
-```
-
-- [ ] `SHA256SUMS.txt` 覆盖全部附件。
-- [ ] Release Notes 写明 VMAFx/VMAF/LakeUI commit 和源码地址。
-- [ ] 如果发布 EUPL 二进制，附上对应源码获取方式。
-- [ ] 安装器未签名时明确提示 SmartScreen，不声称“官方签名”。
-
-## 5. Git
-
-```powershell
-git tag v0.1.0
-git push origin main
-git push origin v0.1.0
-```
-
-- [ ] `git status` 干净。
-- [ ] 没有 `artifacts/`、`bin/`、`obj/`、`dist/`、exe/DLL 被提交。
-- [ ] `LICENSES/` 和 `THIRD-PARTY-NOTICES.md` 与 Release 资产一致。
-- [ ] GitHub Actions 构建通过。
+运行时包含 17 个模型、三套评分器、`libvmafx-1.dll`、`libvmaf-3.dll`、`libzimg-2.dll`、MinGW 运行库。

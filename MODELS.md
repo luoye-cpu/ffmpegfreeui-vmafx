@@ -1,9 +1,10 @@
 # 模型来源
 
-本目录收录 16 个 JSON 模型，按 FFmpegFreeUI 6.6.5 的模型档位组织：
+本目录收录 17 个 JSON 模型，按 FFmpegFreeUI 6.6.5 的模型档位组织：
 
 | 目录 | 模型 |
 | --- | --- |
+| `vmaf_v0.6.1` | `vmaf_v0.6.1neg.json`（AUTO 的 V0 回退） |
 | `vmaf_v1.0.16` | `vmaf_v1.0.16_3d0h.json`、`_5d0h.json`、`_1d5h_2160.json`、`_3d0h_2160.json` |
 | `vmaf_v1.0.16_hfr` | `vmaf_v1.0.16_hfr_3d0h.json`、`_5d0h.json`、`_1d5h_2160.json`、`_3d0h_2160.json` |
 | `hdr_vmaf_v1.1.8` | `hdr_vmaf_v1.1.8_3d0h.json`、`_5d0h.json`、`_1d5h_2160.json`、`_3d0h_2160.json` |

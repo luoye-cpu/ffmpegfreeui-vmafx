@@ -1,3 +1,4 @@
+Imports System.Diagnostics
 Imports System.Windows.Forms
 
 ''' <summary>
@@ -14,11 +15,10 @@ Public Class Entry
     Public Shared Sub Entry()
         Try
             If 注入面板 Is Nothing Then Return
-
-            Dim 面板 As New VmafxLakePanel()
-            注入面板("VMAFx 评测", 面板)
-        Catch
+            注入面板("VMAFx 评测", New VmafxNativeHostPanel())
+        Catch ex As Exception
             ' 插件初始化异常不能抛回宿主加载循环，否则会弹模态框挡住启动。
+            Debug.WriteLine("VmafxBridge Entry failed: " & ex.ToString())
         End Try
     End Sub
 End Class

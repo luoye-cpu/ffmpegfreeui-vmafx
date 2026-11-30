@@ -210,6 +210,86 @@ Public Class ScorerRun
         End Get
     End Property
 
+    Public Const BackendAuto As String = "auto"
+    Public Const BackendCpu As String = "cpu"
+    Public Const BackendCuda As String = "cuda"
+
+    Public Shared ReadOnly Property ZeroCopyScorerPath As String
+        Get
+            Return Path.Combine(AssetRoot, "cuda", "vmafx-score-cuda-zc.exe")
+        End Get
+    End Property
+
+    Public Shared ReadOnly Property LegacyCudaScorerPath As String
+        Get
+            Return Path.Combine(AssetRoot, "cuda", "vmafx-score-cuda.exe")
+        End Get
+    End Property
+
+    Public Shared ReadOnly Property CudaScorerPath As String
+        Get
+            If ZeroCopyScorerReady() Then Return ZeroCopyScorerPath
+            Return LegacyCudaScorerPath
+        End Get
+    End Property
+
+    Public Shared ReadOnly Property CudaScorerAvailable As Boolean
+        Get
+            Try
+                Dim p = CudaScorerPath
+                Dim dll = Path.Combine(Path.GetDirectoryName(p), "libvmafx-1.dll")
+                Dim zimg = Path.Combine(Path.GetDirectoryName(p), "libzimg-2.dll")
+                Return File.Exists(p) AndAlso File.Exists(dll) AndAlso File.Exists(zimg)
+            Catch
+                Return False
+            End Try
+        End Get
+    End Property
+
+    Public Shared ReadOnly Property ZeroCopyScorerAvailable As Boolean
+        Get
+            Try
+                Dim folder = Path.GetDirectoryName(ZeroCopyScorerPath)
+                Return File.Exists(ZeroCopyScorerPath) AndAlso
+                       File.Exists(Path.Combine(folder, "libvmafx-1.dll")) AndAlso
+                       File.Exists(Path.Combine(folder, "libzimg-2.dll"))
+            Catch
+                Return False
+            End Try
+        End Get
+    End Property
+
+    Private Shared Function ZeroCopyScorerReady() As Boolean
+        If Not ZeroCopyScorerAvailable Then Return False
+        ' The zero-copy scorer links against the host's FFmpeg 8 import libraries.
+        ' Without the matching avcodec DLL it cannot even start, so keep the
+        ' legacy CUDA scorer available as a safe fallback.
+        Dim ffmpegDir = Path.GetDirectoryName(FfmpegPath)
+        If Not String.IsNullOrEmpty(ffmpegDir) AndAlso
+           File.Exists(Path.Combine(ffmpegDir, "avcodec-63.dll")) Then Return True
+        Dim pathText = Environment.GetEnvironmentVariable("PATH")
+        If Not String.IsNullOrEmpty(pathText) Then
+            For Each folder In pathText.Split(Path.PathSeparator)
+                Try
+                    If File.Exists(Path.Combine(folder.Trim(), "avcodec-63.dll")) Then Return True
+                Catch
+                End Try
+            Next
+        End If
+        Return False
+    End Function
+
+    Public Shared Function ScorerPathFor(backend As String) As String
+        Select Case If(backend, "").Trim().ToLowerInvariant()
+            Case BackendCuda
+                Return CudaScorerPath
+            Case BackendAuto
+                Return If(CudaScorerAvailable, CudaScorerPath, ScorerPath)
+            Case Else
+                Return ScorerPath
+        End Select
+    End Function
+
     Public Shared ReadOnly Property ModelsDir As String
         Get
             Return Path.Combine(AssetRoot, "models")
@@ -407,15 +487,48 @@ Public Class ScorerRun
     End Function
 
     Public Shared Function RunCapture(args As IEnumerable(Of String), ByRef stderrText As String) As String
-        Dim psi As New ProcessStartInfo(ScorerPath) With {
+        Return RunCaptureAt(ScorerPath, args, stderrText)
+    End Function
+
+    Private Shared Sub AddPathFolder(parts As List(Of String), folder As String)
+        If String.IsNullOrWhiteSpace(folder) Then Return
+        Try
+            Dim full = Path.GetFullPath(folder)
+            If Directory.Exists(full) AndAlso Not parts.Any(Function(p) String.Equals(p, full, StringComparison.OrdinalIgnoreCase)) Then
+                parts.Add(full)
+            End If
+        Catch
+        End Try
+    End Sub
+
+    Private Shared Sub ConfigureScorerEnvironment(psi As ProcessStartInfo, scorerPath As String)
+        Dim parts As New List(Of String)
+        AddPathFolder(parts, Path.GetDirectoryName(scorerPath))
+        AddPathFolder(parts, AssetRoot)
+        AddPathFolder(parts, Path.GetDirectoryName(FfmpegPath))
+        AddPathFolder(parts, AppContext.BaseDirectory)
+
+        Dim existing = Environment.GetEnvironmentVariable("PATH")
+        If Not String.IsNullOrWhiteSpace(existing) Then
+            For Each folder In existing.Split(Path.PathSeparator)
+                AddPathFolder(parts, folder)
+            Next
+        End If
+
+        If parts.Count > 0 Then psi.EnvironmentVariables("PATH") = String.Join(Path.PathSeparator, parts)
+    End Sub
+
+    Public Shared Function RunCaptureAt(scorerPath As String, args As IEnumerable(Of String), ByRef stderrText As String) As String
+        Dim psi As New ProcessStartInfo(scorerPath) With {
             .UseShellExecute = False,
             .RedirectStandardOutput = True,
             .RedirectStandardError = True,
             .CreateNoWindow = True,
-            .WorkingDirectory = AssetRoot,
+            .WorkingDirectory = Path.GetDirectoryName(scorerPath),
             .StandardOutputEncoding = Encoding.UTF8,
             .StandardErrorEncoding = Encoding.UTF8
         }
+        ConfigureScorerEnvironment(psi, scorerPath)
         For Each a In args
             psi.ArgumentList.Add(a)
         Next
@@ -433,6 +546,33 @@ Public Class ScorerRun
             stderrText = errTask.Result
             Return outTask.Result
         End Using
+    End Function
+
+    Public Shared Function CheckCuda(ByRef errorText As String) As Boolean
+        errorText = ""
+        If Not CudaScorerAvailable Then
+            errorText = "未安装 CUDA 评分器"
+            Return False
+        End If
+        Try
+            Dim stderrText As String = ""
+            Dim json = RunCaptureAt(CudaScorerPath, {"cuda-info"}, stderrText)
+            If String.IsNullOrWhiteSpace(json) Then
+                errorText = "评分器无输出；stderr=" & stderrText
+                Return False
+            End If
+            Using doc = JsonDocument.Parse(json.Trim())
+                Dim value As JsonElement
+                If doc.RootElement.TryGetProperty("cuda", value) AndAlso value.ValueKind = JsonValueKind.True Then
+                    Return True
+                End If
+                errorText = If(stderrText.Trim() <> "", stderrText.Trim(), "CUDA 初始化失败")
+                Return False
+            End Using
+        Catch ex As Exception
+            errorText = ex.Message
+            Return False
+        End Try
     End Function
 
     Public Shared Function ListModels() As List(Of ModelInfo)
@@ -475,23 +615,25 @@ Public Class ScorerRun
         End Using
     End Function
 
-    Public Sub Start(arguments As IEnumerable(Of String), jsonPath As String)
+    Public Sub Start(arguments As IEnumerable(Of String), jsonPath As String, Optional scorerPath As String = Nothing)
         If IsRunning Then Throw New InvalidOperationException("已有评测在运行")
+        If String.IsNullOrWhiteSpace(scorerPath) Then scorerPath = ScorerPath
         _jsonPath = jsonPath
         _resultLine = ""
         _stderr.Clear()
         _cancelled = False
         _completedRaised = False
 
-        Dim psi As New ProcessStartInfo(ScorerPath) With {
+        Dim psi As New ProcessStartInfo(scorerPath) With {
             .UseShellExecute = False,
             .RedirectStandardOutput = True,
             .RedirectStandardError = True,
             .CreateNoWindow = True,
-            .WorkingDirectory = AssetRoot,
+            .WorkingDirectory = Path.GetDirectoryName(scorerPath),
             .StandardOutputEncoding = Encoding.UTF8,
             .StandardErrorEncoding = Encoding.UTF8
         }
+        ConfigureScorerEnvironment(psi, scorerPath)
         For Each a In arguments
             psi.ArgumentList.Add(a)
         Next

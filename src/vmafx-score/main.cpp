@@ -17,9 +17,30 @@
 #include <libvmaf/libvmaf.h>
 #include <libvmaf/model.h>
 #include <libvmaf/picture.h>
+#ifdef VMAFX_ENABLE_CUDA
+#include <libvmaf/libvmaf_cuda.h>
+#endif
+#ifdef VMAFX_ZEROCOPY_CUDA
+#include <vmafx/vmafx.h>
+#include <vmafx/device.h>
+#include <vmafx/frame.h>
+#include <vmafx/context.h>
+#include <vmafx/model.h>
+#include <vmafx/score.h>
+extern "C" {
+#include <libavformat/avformat.h>
+#include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_cuda.h>
+#include <libavutil/pixdesc.h>
+#include <libavutil/error.h>
+}
+#endif
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <deque>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -34,7 +55,7 @@
 
 namespace fs = std::filesystem;
 
-static const char *kVersion = "0.1.0";
+static const char *kVersion = "0.2.0";
 
 // ---------------------------------------------------------------------------
 // UTF-8 / wide helpers
@@ -277,7 +298,9 @@ struct FrameSource {
     size_t frame_size() const
     {
         size_t samples = (size_t)width * height;
-        samples += 2 * ((size_t)(width / 2) * (height / 2));
+        // 4:2:0 chroma is ceil(w/2) x ceil(h/2); odd frame sizes are legal on
+        // the pipe path and must not under-read the rawvideo stream.
+        samples += 2 * ((size_t)((width + 1) / 2) * (size_t)((height + 1) / 2));
         return samples * (bitdepth > 8 ? 2 : 1);
     }
 };
@@ -439,6 +462,8 @@ struct ScoreOptions {
     unsigned threads = 0;
     unsigned subsample = 0;
     bool gpu_off = false;
+    bool decode_cuda = false;
+    std::wstring cuda_device = L"0";
     int scale_w = 0, scale_h = 0;
     std::wstring trim_start, trim_dur;
     std::string color_range_ref, color_primaries_ref, color_trc_ref, color_matrix_ref;
@@ -459,7 +484,662 @@ static void copy_picture(VmafPicture &pic, const std::vector<uint8_t> &buf)
     }
 }
 
-static int do_score(const ScoreOptions &opt)
+#ifdef VMAFX_ZEROCOPY_CUDA
+
+// ---------------------------------------------------------------------------
+// Zero-copy CUDA path
+//
+// The normal CUDA path asks ffmpeg for raw CPU frames, then uploads them into
+// preallocated VMAF pictures. This path keeps decoded frames on the GPU:
+// libavcodec writes AV_PIX_FMT_CUDA frames, and VMAFx imports those device
+// pointers directly through vmafx_context_import_frame(). VMAFX_IMPORT_ALLOW_COPY
+// is deliberately not set, so a layout that cannot be bound is an error, never
+// a silent host copy.
+// ---------------------------------------------------------------------------
+
+struct ZeroCopyUnavailable : std::runtime_error {
+    explicit ZeroCopyUnavailable(const std::string &why) : std::runtime_error(why) {}
+};
+
+static std::string av_error_text(int ret)
+{
+    char buf[AV_ERROR_MAX_STRING_SIZE]{};
+    if (av_strerror(ret, buf, sizeof(buf)) < 0) return std::to_string(ret);
+    return buf;
+}
+
+static void throw_vmafx(VmafxStatus st, VmafxError *err, const std::string &what)
+{
+    std::string msg = what + " (status " + std::to_string((int)st) + ")";
+    if (err) {
+        const char *detail = vmafx_error_message(err);
+        if (detail && *detail) msg += ": " + std::string(detail);
+        vmafx_error_free(err);
+    }
+    throw std::runtime_error(msg);
+}
+
+static void throw_zero(VmafxStatus st, VmafxError *err, const std::string &what)
+{
+    std::string msg = what + " (status " + std::to_string((int)st) + ")";
+    if (err) {
+        const char *detail = vmafx_error_message(err);
+        if (detail && *detail) msg += ": " + std::string(detail);
+        vmafx_error_free(err);
+    }
+    throw ZeroCopyUnavailable(msg);
+}
+
+static uint32_t vmafx_range(const std::string &s)
+{
+    if (s == "full" || s == "pc" || s == "jpeg") return VMAFX_COLOR_RANGE_FULL;
+    if (s == "limited" || s == "tv" || s == "mpeg") return VMAFX_COLOR_RANGE_LIMITED;
+    return VMAFX_COLOR_RANGE_UNKNOWN;
+}
+
+static uint32_t vmafx_primaries(const std::string &s)
+{
+    if (s == "bt709") return VMAFX_COLOR_PRIMARIES_BT709;
+    if (s == "bt2020") return VMAFX_COLOR_PRIMARIES_BT2020;
+    if (s == "smpte432" || s == "display-p3") return VMAFX_COLOR_PRIMARIES_SMPTE432;
+    return VMAFX_COLOR_PRIMARIES_UNKNOWN;
+}
+
+static uint32_t vmafx_trc(const std::string &s)
+{
+    if (s == "bt709") return VMAFX_COLOR_TRC_BT709;
+    if (s == "smpte2084" || s == "pq") return VMAFX_COLOR_TRC_SMPTE2084;
+    if (s == "arib-std-b67" || s == "hlg") return VMAFX_COLOR_TRC_HLG;
+    if (s == "iec61966-2-1" || s == "srgb") return VMAFX_COLOR_TRC_SRGB;
+    if (s == "linear") return VMAFX_COLOR_TRC_LINEAR;
+    return VMAFX_COLOR_TRC_UNKNOWN;
+}
+
+static uint32_t vmafx_matrix(const std::string &s)
+{
+    if (s == "bt709") return VMAFX_COLOR_MATRIX_BT709;
+    if (s == "bt2020nc" || s == "bt2020ncl") return VMAFX_COLOR_MATRIX_BT2020_NCL;
+    if (s == "ictcp") return VMAFX_COLOR_MATRIX_ICTCP;
+    if (s == "smpte170m" || s == "bt601") return VMAFX_COLOR_MATRIX_BT601;
+    if (s == "bt2020c" || s == "bt2020cl") return VMAFX_COLOR_MATRIX_BT2020_CL;
+    return VMAFX_COLOR_MATRIX_UNKNOWN;
+}
+
+static VmafxColor make_vmafx_color(const VideoInfo &vi,
+                                   const std::string &range_override,
+                                   const std::string &primaries_override,
+                                   const std::string &trc_override,
+                                   const std::string &matrix_override)
+{
+    VmafxColor c{};
+    c.range = vmafx_range(range_override.empty() ? vi.color_range : range_override);
+    c.primaries = vmafx_primaries(primaries_override.empty() ? vi.color_primaries : primaries_override);
+    c.trc = vmafx_trc(trc_override.empty() ? vi.color_transfer : trc_override);
+    c.matrix = vmafx_matrix(matrix_override.empty() ? vi.color_space : matrix_override);
+    return c;
+}
+
+static bool vmafx_color_complete(const VmafxColor &c)
+{
+    return c.range != VMAFX_COLOR_RANGE_UNKNOWN &&
+           c.primaries != VMAFX_COLOR_PRIMARIES_UNKNOWN &&
+           c.trc != VMAFX_COLOR_TRC_UNKNOWN &&
+           c.matrix != VMAFX_COLOR_MATRIX_UNKNOWN;
+}
+
+static enum AVPixelFormat cuda_get_format(AVCodecContext *, const enum AVPixelFormat *fmt)
+{
+    for (const enum AVPixelFormat *p = fmt; *p != AV_PIX_FMT_NONE; ++p)
+        if (*p == AV_PIX_FMT_CUDA) return *p;
+    return AV_PIX_FMT_NONE;
+}
+
+class CudaDecoder {
+public:
+    CudaDecoder() = default;
+    ~CudaDecoder() { close(); }
+    CudaDecoder(const CudaDecoder &) = delete;
+    CudaDecoder &operator=(const CudaDecoder &) = delete;
+
+    bool open(const std::wstring &path, AVBufferRef *hw, std::string &why)
+    {
+        std::string utf8 = to_utf8(path);
+        int ret = avformat_open_input(&fmt_, utf8.c_str(), nullptr, nullptr);
+        if (ret < 0) {
+            why = "cannot open " + utf8 + ": " + av_error_text(ret);
+            return false;
+        }
+        ret = avformat_find_stream_info(fmt_, nullptr);
+        if (ret < 0) {
+            why = "cannot read stream info: " + av_error_text(ret);
+            return false;
+        }
+        const AVCodec *codec = nullptr;
+        stream_ = av_find_best_stream(fmt_, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
+        if (stream_ < 0 || !codec) {
+            why = "no video stream";
+            return false;
+        }
+        dec_ = avcodec_alloc_context3(codec);
+        if (!dec_) {
+            why = "avcodec_alloc_context3 failed";
+            return false;
+        }
+        ret = avcodec_parameters_to_context(dec_, fmt_->streams[stream_]->codecpar);
+        if (ret < 0) {
+            why = "avcodec_parameters_to_context failed: " + av_error_text(ret);
+            return false;
+        }
+        dec_->hw_device_ctx = av_buffer_ref(hw);
+        if (!dec_->hw_device_ctx) {
+            why = "av_buffer_ref(hw_device_ctx) failed";
+            return false;
+        }
+        dec_->get_format = cuda_get_format;
+        dec_->thread_count = 0;
+        ret = avcodec_open2(dec_, codec, nullptr);
+        if (ret < 0) {
+            why = "avcodec_open2 failed: " + av_error_text(ret);
+            return false;
+        }
+        pkt_ = av_packet_alloc();
+        if (!pkt_) {
+            why = "cannot allocate packet";
+            return false;
+        }
+        return true;
+    }
+
+    AVFrame *next(std::string &why)
+    {
+        if (!dec_) return nullptr;
+        AVFrame *out = av_frame_alloc();
+        if (!out) {
+            why = "av_frame_alloc failed";
+            return nullptr;
+        }
+        for (;;) {
+            int ret = avcodec_receive_frame(dec_, out);
+            if (ret == 0) return out;
+            if (ret == AVERROR_EOF) {
+                av_frame_free(&out);
+                return nullptr;
+            }
+            if (ret != AVERROR(EAGAIN)) {
+                why = "avcodec_receive_frame failed: " + av_error_text(ret);
+                av_frame_free(&out);
+                return nullptr;
+            }
+            if (eof_) {
+                av_frame_free(&out);
+                return nullptr;
+            }
+
+            for (;;) {
+                ret = av_read_frame(fmt_, pkt_);
+                if (ret == AVERROR_EOF) {
+                    eof_ = true;
+                    ret = avcodec_send_packet(dec_, nullptr);
+                    if (ret < 0 && ret != AVERROR(EAGAIN)) {
+                        why = "avcodec_send_packet(flush) failed: " + av_error_text(ret);
+                        av_frame_free(&out);
+                        return nullptr;
+                    }
+                    break;
+                }
+                if (ret < 0) {
+                    why = "av_read_frame failed: " + av_error_text(ret);
+                    av_frame_free(&out);
+                    return nullptr;
+                }
+                if (pkt_->stream_index != stream_) {
+                    av_packet_unref(pkt_);
+                    continue;
+                }
+                ret = avcodec_send_packet(dec_, pkt_);
+                av_packet_unref(pkt_);
+                if (ret < 0 && ret != AVERROR(EAGAIN)) {
+                    why = "avcodec_send_packet failed: " + av_error_text(ret);
+                    av_frame_free(&out);
+                    return nullptr;
+                }
+                break;
+            }
+        }
+    }
+
+    void close()
+    {
+        av_packet_free(&pkt_);
+        avcodec_free_context(&dec_);
+        avformat_close_input(&fmt_);
+        stream_ = -1;
+        eof_ = false;
+    }
+
+private:
+    AVFormatContext *fmt_ = nullptr;
+    AVCodecContext *dec_ = nullptr;
+    AVPacket *pkt_ = nullptr;
+    int stream_ = -1;
+    bool eof_ = false;
+};
+
+static void sync_cuda_decode(CUcontext cuda_ctx)
+{
+    CUcontext previous = nullptr;
+    CUresult r = cuCtxPushCurrent(cuda_ctx);
+    if (r != CUDA_SUCCESS)
+        throw std::runtime_error("cuCtxPushCurrent failed: " + std::to_string((int)r));
+    r = cuCtxSynchronize();
+    CUresult pop = cuCtxPopCurrent(&previous);
+    if (r != CUDA_SUCCESS)
+        throw std::runtime_error("cuCtxSynchronize failed: " + std::to_string((int)r));
+    if (pop != CUDA_SUCCESS)
+        throw std::runtime_error("cuCtxPopCurrent failed: " + std::to_string((int)pop));
+}
+
+struct PendingPair {
+    AVFrame *ref = nullptr;
+    AVFrame *dist = nullptr;
+};
+
+static void finish_pending(PendingPair &pair)
+{
+    av_frame_free(&pair.ref);
+    av_frame_free(&pair.dist);
+}
+
+static void validate_cuda_frame(AVFrame *f, int out_w, int out_h)
+{
+    if (!f || f->format != AV_PIX_FMT_CUDA)
+        throw ZeroCopyUnavailable("decoder did not produce AV_PIX_FMT_CUDA frames");
+    if (!f->hw_frames_ctx)
+        throw ZeroCopyUnavailable("CUDA frame has no hw_frames_ctx");
+    auto *fc = reinterpret_cast<AVHWFramesContext *>(f->hw_frames_ctx->data);
+    if (!fc)
+        throw ZeroCopyUnavailable("CUDA frame has an invalid hw_frames_ctx");
+    if (fc->sw_format != AV_PIX_FMT_NV12 && fc->sw_format != AV_PIX_FMT_P010)
+        throw ZeroCopyUnavailable("unsupported CUDA surface format: " +
+                                  std::string(av_get_pix_fmt_name(fc->sw_format) ?: "?"));
+    if (f->width != out_w || f->height != out_h)
+        throw ZeroCopyUnavailable("decoded frame is " + std::to_string(f->width) + "x" +
+                                  std::to_string(f->height) + ", expected " +
+                                  std::to_string(out_w) + "x" + std::to_string(out_h));
+    if (!f->data[0] || !f->data[1])
+        throw ZeroCopyUnavailable("CUDA frame has no luma/chroma plane");
+}
+
+static VmafxFrame *import_device_frame(VmafxContext *ctx, VmafxDevice *dev, AVFrame *f,
+                                       const char *input, std::string &why){
+    auto *fc = reinterpret_cast<AVHWFramesContext *>(f->hw_frames_ctx->data);
+    const bool ten_bit = fc->sw_format == AV_PIX_FMT_P010;
+
+    VmafxFrameImport fi = VMAFX_FRAME_IMPORT_INIT;
+    fi.memory = VMAFX_MEMORY_DEVICE_POINTER;
+    fi.pix_fmt = ten_bit ? VMAFX_PIXEL_FORMAT_P010 : VMAFX_PIXEL_FORMAT_NV12;
+    fi.bpc = ten_bit ? 10 : 8;
+    fi.w = (uint32_t)f->width;
+    fi.h = (uint32_t)f->height;
+    fi.n_planes = 2;
+    fi.plane[0].handle = (uintptr_t)f->data[0];
+    fi.plane[0].pitch = (uint64_t)f->linesize[0];
+    fi.plane[1].handle = (uintptr_t)f->data[1];
+    fi.plane[1].pitch = (uint64_t)f->linesize[1];
+    fi.flags = 0; // zero copy only; never VMAFX_IMPORT_ALLOW_COPY
+
+    fi.release = nullptr;
+    fi.user = nullptr;
+
+    VmafxFrame *vf = nullptr;
+    VmafxError *err = nullptr;
+    VmafxStatus st = vmafx_context_import_frame(ctx, dev, &fi, input, &vf, &err);
+    if (st != VMAFX_OK) {
+        why = "vmafx_context_import_frame(" + std::string(input) + ") failed";
+        if (err) {
+            const char *detail = vmafx_error_message(err);
+            if (detail && *detail) why += ": " + std::string(detail);
+            vmafx_error_free(err);
+        }
+        av_frame_free(&f);
+        return nullptr;
+    }
+    return vf;
+}
+
+struct ZeroCopySession {
+    AVBufferRef *hw = nullptr;
+    AVCUDADeviceContext *cu = nullptr;
+    CudaDecoder ref;
+    CudaDecoder dist;
+    VmafxDevice *dev = nullptr;
+    VmafxContext *ctx = nullptr;
+    VmafxModel *model = nullptr;
+    std::string device_name;
+
+    ~ZeroCopySession() { cleanup(); }
+
+    void cleanup()
+    {
+        if (ctx) {
+            VmafxError *err = nullptr;
+            vmafx_context_destroy(ctx, &err);
+            if (err) vmafx_error_free(err);
+            ctx = nullptr;
+        }
+        vmafx_model_unref(model);
+        model = nullptr;
+        vmafx_device_unref(dev);
+        dev = nullptr;
+        ref.close();
+        dist.close();
+        av_buffer_unref(&hw);
+        hw = nullptr;
+        cu = nullptr;
+    }
+
+    void open_inputs(const ScoreOptions &opt)
+    {
+        std::string device = to_utf8(opt.cuda_device);
+        int ret = av_hwdevice_ctx_create(&hw, AV_HWDEVICE_TYPE_CUDA,
+                                         device.empty() ? nullptr : device.c_str(), nullptr, 0);
+        if (ret < 0)
+            throw ZeroCopyUnavailable("av_hwdevice_ctx_create(CUDA) failed: " + av_error_text(ret));
+        auto *dc = reinterpret_cast<AVHWDeviceContext *>(hw->data);
+        cu = reinterpret_cast<AVCUDADeviceContext *>(dc->hwctx);
+        if (!cu)
+            throw ZeroCopyUnavailable("CUDA device context has no hwctx");
+
+        std::string why;
+        if (!ref.open(opt.ref, hw, why))
+            throw ZeroCopyUnavailable("reference: " + why);
+        if (!dist.open(opt.dist, hw, why))
+            throw ZeroCopyUnavailable("distorted: " + why);
+    }
+
+    void configure(const ScoreOptions &opt, bool hdr_model,
+                   const VmafxColor &ref_color, const VmafxColor &dist_color)
+    {
+        if (!cu || !cu->cuda_ctx)
+            throw ZeroCopyUnavailable("CUDA device context has no CUDA context after decoding");
+        VmafxDeviceDesc dd = VMAFX_DEVICE_DESC_INIT;
+        dd.backend = VMAFX_BACKEND_CUDA;
+        dd.index = -1;
+        dd.external[0] = (uintptr_t)cu->cuda_ctx;
+        // FFmpeg 8 deliberately leaves AVCUDADeviceContext.stream NULL, which
+        // means "the default CUstream". VMAFx cannot use the special legacy
+        // handle as an external stream, so let it create a stream in the same
+        // context and synchronise the decoded frame with cuCtxSynchronize().
+        dd.external[1] = cu->stream ? (uintptr_t)cu->stream : (uintptr_t)0;
+        VmafxError *err = nullptr;
+        VmafxStatus st = vmafx_device_create(&dd, &dev, &err);
+        if (st != VMAFX_OK) throw_zero(st, err, "vmafx_device_create(CUDA)");
+
+        VmafxDeviceInfo di = VMAFX_DEVICE_INFO_INIT;
+        if (vmafx_device_describe(dev, &di, &err) == VMAFX_OK && di.name)
+            device_name = di.name;
+        if (err) { vmafx_error_free(err); err = nullptr; }
+
+        VmafxContextConfig cc = VMAFX_CONTEXT_CONFIG_INIT;
+        cc.log_level = VMAFX_LOG_LEVEL_ERROR;
+        cc.n_threads = opt.threads;
+        cc.n_subsample = opt.subsample;
+        st = vmafx_context_create(&cc, &ctx, &err);
+        if (st != VMAFX_OK) throw_zero(st, err, "vmafx_context_create");
+
+        st = vmafx_context_use_device(ctx, dev, &err);
+        if (st != VMAFX_OK) throw_zero(st, err, "vmafx_context_use_device");
+
+        std::string model_path = to_utf8(opt.model);
+        st = vmafx_model_load_file(nullptr, model_path.c_str(), &model, &err);
+        if (st != VMAFX_OK) throw_zero(st, err, "vmafx_model_load_file");
+
+        st = vmafx_context_use_model(ctx, model, &err);
+        if (st != VMAFX_OK) throw_zero(st, err, "vmafx_context_use_model");
+
+        if (hdr_model) {
+            st = vmafx_context_set_default_color(ctx, &ref_color, &dist_color, &err);
+            if (st != VMAFX_OK) throw_zero(st, err, "vmafx_context_set_default_color");
+        }
+    }
+};
+
+static int do_score_cuda_zero(const ScoreOptions &opt)
+{
+    const std::wstring ffprobe = opt.ffprobe.empty() ? L"ffprobe.exe" : opt.ffprobe;
+
+    VideoInfo ref_info = probe_video(ffprobe, opt.ref);
+    VideoInfo dist_info = probe_video(ffprobe, opt.dist);
+    const std::string model_json = read_text_file(opt.model);
+    const bool hdr_model = model_is_hdr(model_json);
+
+    // HDR-VMAF's conversion_target is a host-side zimg pipeline.  VMAFx
+    // rejects device pictures for that target, so a zero-copy import can
+    // never satisfy an HDR model.  Bail out before touching CUDA decode and
+    // let the pipe path handle the host conversion.
+    if (hdr_model)
+        throw ZeroCopyUnavailable("HDR model needs host picture conversion; using the pipe path");
+
+    const int out_w = opt.scale_w > 0 ? opt.scale_w : (opt.width > 0 ? opt.width : ref_info.width);
+    const int out_h = opt.scale_h > 0 ? opt.scale_h : (opt.height > 0 ? opt.height : ref_info.height);
+    if (out_w <= 0 || out_h <= 0) throw std::runtime_error("invalid output dimensions");
+
+    const std::string requested_pix_fmt = opt.pix_fmt;
+    std::string pix_fmt = requested_pix_fmt;
+    if (pix_fmt.empty())
+        pix_fmt = (hdr_model || ref_info.bitdepth > 8) ? "yuv420p10le" : "yuv420p";
+    if (pix_fmt != "yuv420p" && pix_fmt != "yuv420p10le")
+        throw std::runtime_error("only yuv420p and yuv420p10le are supported");
+    const int bitdepth = pix_fmt == "yuv420p10le" ? 10 : 8;
+
+    if (!opt.trim_start.empty() && opt.trim_start != L"0")
+        throw ZeroCopyUnavailable("trim-start is not implemented on the zero-copy path");
+    if (!opt.trim_dur.empty() && opt.trim_dur != L"0")
+        throw ZeroCopyUnavailable("trim-duration is not implemented on the zero-copy path");
+    if (out_w != ref_info.width || out_h != ref_info.height)
+        throw ZeroCopyUnavailable("output scaling needs the pipe path");
+    if (dist_info.width != out_w || dist_info.height != out_h)
+        throw ZeroCopyUnavailable("reference/distorted geometry differs; pipe path scales them");
+    if ((out_w & 1) || (out_h & 1))
+        throw ZeroCopyUnavailable("odd frame dimensions are not supported by NV12/P010 import");
+    if (ref_info.bitdepth != bitdepth || dist_info.bitdepth != bitdepth)
+        throw ZeroCopyUnavailable("requested " + std::to_string(bitdepth) +
+                                  "-bit output does not match decoded " +
+                                  std::to_string(ref_info.bitdepth) + "-bit input");
+    if (hdr_model && bitdepth < 10)
+        throw ZeroCopyUnavailable("HDR model needs a 10-bit conversion; pipe path converts it");
+
+    VmafxColor ref_color = make_vmafx_color(ref_info, opt.color_range_ref, opt.color_primaries_ref,
+                                            opt.color_trc_ref, opt.color_matrix_ref);
+    VmafxColor dist_color = make_vmafx_color(dist_info, opt.color_range_dist, opt.color_primaries_dist,
+                                             opt.color_trc_dist, opt.color_matrix_dist);
+    if (hdr_model) {
+        if (!vmafx_color_complete(ref_color) || !vmafx_color_complete(dist_color))
+            throw std::runtime_error(
+                "HDR model needs complete colorimetry for both inputs: "
+                "--color-range/--color-primaries/--color-trc/--color-matrix for ref and dist");
+        if (ref_color.trc == VMAFX_COLOR_TRC_HLG || dist_color.trc == VMAFX_COLOR_TRC_HLG)
+            throw std::runtime_error(
+                "HLG is not supported by HDR-VMAF v1.1.8; use an SDR model and treat the score as a lower bound");
+    } else if (ref_color.trc == VMAFX_COLOR_TRC_SMPTE2084 || ref_color.trc == VMAFX_COLOR_TRC_HLG) {
+        std::cerr << "warning: SDR model selected for HDR input; score is not meaningful\n";
+    }
+
+    ZeroCopySession session;
+    session.open_inputs(opt);
+
+    std::string why;
+    AVFrame *rf = session.ref.next(why);
+    if (!rf) {
+        if (!why.empty()) throw ZeroCopyUnavailable("CUDA reference decode failed: " + why);
+        throw std::runtime_error("no frames decoded from reference");
+    }
+    AVFrame *df = session.dist.next(why);
+    if (!df) {
+        if (!why.empty()) throw ZeroCopyUnavailable("CUDA distorted decode failed: " + why);
+        throw std::runtime_error("no frames decoded from distorted input");
+    }
+    validate_cuda_frame(rf, out_w, out_h);
+    validate_cuda_frame(df, out_w, out_h);
+    try {
+        sync_cuda_decode(session.cu->cuda_ctx);
+    } catch (const std::exception &e) {
+        throw ZeroCopyUnavailable(std::string("cannot synchronise CUDA decode: ") + e.what());
+    }
+
+    // Decoding the first pair initialises the shared CUDA hwdevice; the
+    // AVHWFramesContext / AVCUDADeviceContext handles are valid from here.
+    session.configure(opt, hdr_model, ref_color, dist_color);
+    uint32_t max_in_flight = vmafx_context_max_in_flight(session.ctx);
+    if (max_in_flight < 1) max_in_flight = 1;
+    std::deque<PendingPair> pending;
+
+    VmafxFrame *ref_frame = import_device_frame(session.ctx, session.dev, rf, "reference", why);
+    if (!ref_frame) throw ZeroCopyUnavailable(why);
+    VmafxFrame *dist_frame = import_device_frame(session.ctx, session.dev, df, "distorted", why);
+    if (!dist_frame) {
+        vmafx_frame_unref(ref_frame);
+        av_frame_free(&rf);
+        av_frame_free(&df);
+        throw ZeroCopyUnavailable(why);
+    }
+
+    PendingPair first_pair;
+    first_pair.ref = rf;
+    first_pair.dist = df;
+    VmafxError *err = nullptr;
+    VmafxStatus st = vmafx_submit(session.ctx, ref_frame, dist_frame, 0, &err);
+    if (st != VMAFX_OK) throw_vmafx(st, err, "vmafx_submit(frame 0)");
+    pending.push_back(std::move(first_pair));
+
+    unsigned index = 1;
+    auto started = std::chrono::steady_clock::now();
+    while (true) {
+        rf = session.ref.next(why);
+        if (!rf && !why.empty())
+            throw std::runtime_error("CUDA reference decode failed at frame " + std::to_string(index) + ": " + why);
+        df = session.dist.next(why);
+        if (!df && !why.empty())
+            throw std::runtime_error("CUDA distorted decode failed at frame " + std::to_string(index) + ": " + why);
+        if (!rf && !df) break;
+        if (!rf || !df)
+            throw std::runtime_error("reference and distorted frame counts differ at frame " +
+                                     std::to_string(index));
+        validate_cuda_frame(rf, out_w, out_h);
+        validate_cuda_frame(df, out_w, out_h);
+        sync_cuda_decode(session.cu->cuda_ctx);
+
+        ref_frame = import_device_frame(session.ctx, session.dev, rf, "reference", why);
+        if (!ref_frame) {
+            av_frame_free(&rf);
+            av_frame_free(&df);
+            throw std::runtime_error("frame " + std::to_string(index) + ": " + why);
+        }
+        dist_frame = import_device_frame(session.ctx, session.dev, df, "distorted", why);
+        if (!dist_frame) {
+            vmafx_frame_unref(ref_frame);
+            av_frame_free(&rf);
+            av_frame_free(&df);
+            throw std::runtime_error("frame " + std::to_string(index) + ": " + why);
+        }
+        PendingPair pair;
+        pair.ref = rf;
+        pair.dist = df;
+        st = vmafx_submit(session.ctx, ref_frame, dist_frame, index, &err);
+        if (st != VMAFX_OK) throw_vmafx(st, err, "vmafx_submit(frame " + std::to_string(index) + ")");
+        pending.push_back(std::move(pair));
+        while (pending.size() > max_in_flight) {
+            finish_pending(pending.front());
+            pending.pop_front();
+        }
+
+        ++index;
+        if (index == 1 || index % 10 == 0) {
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            double fps = sec > 0 ? index / sec : 0.0;
+            std::cout << "{\"event\":\"progress\",\"frame\":" << index
+                      << ",\"fps\":" << std::fixed << std::setprecision(2) << fps << "}"
+                      << std::endl;
+        }
+    }
+
+    if (index == 0) throw std::runtime_error("no frames decoded");
+    st = vmafx_flush(session.ctx, &err);
+    if (st != VMAFX_OK) throw_vmafx(st, err, "vmafx_flush");
+    while (!pending.empty()) {
+        finish_pending(pending.front());
+        pending.pop_front();
+    }
+
+    const unsigned step = opt.subsample > 1 ? opt.subsample : 1;
+    std::vector<double> scores;
+    std::vector<unsigned> score_indices;
+    scores.reserve((index + step - 1) / step);
+    score_indices.reserve(scores.capacity());
+    for (unsigned i = 0; i < index; i += step) {
+        VmafxScore score = VMAFX_SCORE_INIT;
+        st = vmafx_score_frame(session.ctx, session.model, i, &score, &err);
+        if (st != VMAFX_OK)
+            throw_vmafx(st, err, "vmafx_score_frame(" + std::to_string(i) + ")");
+        scores.push_back(score.value);
+        score_indices.push_back(i);
+    }
+    if (scores.empty()) throw std::runtime_error("no scores produced");
+
+    auto pooled = [&](uint32_t method, const char *name) {
+        VmafxPooledScore score = VMAFX_POOLED_SCORE_INIT;
+        VmafxError *e = nullptr;
+        VmafxStatus s = vmafx_score_pooled(session.ctx, session.model, method, 0,
+                                           (int64_t)index - 1, &score, &e);
+        if (s != VMAFX_OK) throw_vmafx(s, e, std::string("vmafx_score_pooled(") + name + ")");
+        return score.value;
+    };
+    const double mean = pooled(VMAFX_POOL_MEAN, "mean");
+    const double mn = pooled(VMAFX_POOL_MIN, "min");
+    const double mx = pooled(VMAFX_POOL_MAX, "max");
+    const double hm = pooled(VMAFX_POOL_HARMONIC_MEAN, "harmonic_mean");
+
+    if (!opt.json.empty()) {
+        std::ofstream out(fs::path(opt.json), std::ios::binary);
+        if (!out) throw std::runtime_error("cannot open JSON output");
+        out << "{\n";
+        out << "  \"version\": \"vmafx-score " << kVersion << "\",\n";
+        out << "  \"backend\": \"cuda\",\n";
+        out << "  \"decode\": \"cuda\",\n";
+        out << "  \"model\": \"" << json_escape(to_utf8(opt.model)) << "\",\n";
+        if (!session.device_name.empty())
+            out << "  \"device\": \"" << json_escape(session.device_name) << "\",\n";
+        out << "  \"width\": " << out_w << ",\n";
+        out << "  \"height\": " << out_h << ",\n";
+        out << "  \"bitdepth\": " << bitdepth << ",\n";
+        out << "  \"frames\": [\n";
+        for (size_t i = 0; i < scores.size(); ++i) {
+            out << "    {\"frameNum\": " << score_indices[i] << ", \"metrics\": {\"vmaf\": "
+                << std::fixed << std::setprecision(6) << scores[i] << "}}";
+            if (i + 1 != scores.size()) out << ",";
+            out << "\n";
+        }
+        out << "  ],\n";
+        out << "  \"pooled_metrics\": {\"vmaf\": {";
+        out << "\"min\": " << std::fixed << std::setprecision(6) << mn << ", ";
+        out << "\"max\": " << mx << ", ";
+        out << "\"mean\": " << mean << ", ";
+        out << "\"harmonic_mean\": " << hm << "}}\n";
+        out << "}\n";
+    }
+
+    std::cout << "{\"event\":\"result\",\"frames\":" << index
+              << ",\"scored_frames\":" << scores.size()
+              << ",\"backend\":\"cuda\",\"decode\":\"cuda\""
+              << ",\"mean\":" << std::fixed << std::setprecision(6) << mean
+              << ",\"min\":" << mn << ",\"max\":" << mx << ",\"harmonic_mean\":" << hm
+              << ",\"json\":\"" << json_escape(to_utf8(opt.json)) << "\"}" << std::endl;
+    return 0;
+}
+
+#endif // VMAFX_ZEROCOPY_CUDA
+
+static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
 {
     const std::wstring ffmpeg = opt.ffmpeg.empty() ? L"ffmpeg.exe" : opt.ffmpeg;
     const std::wstring ffprobe = opt.ffprobe.empty() ? L"ffprobe.exe" : opt.ffprobe;
@@ -519,9 +1199,53 @@ static int do_score(const ScoreOptions &opt)
     cfg.n_threads = opt.threads;
     cfg.n_subsample = opt.subsample;
     cfg.cpumask = 0;
-    cfg.gpumask = opt.gpu_off ? ~(uint64_t)0 : 0;
+
+#ifdef VMAFX_ENABLE_CUDA
+    VmafCudaState *cu_state = nullptr;
+    // HDR-VMAF's host-side conversion_target cannot consume preallocated
+    // device pictures.  Keep HDR scoring on host pictures even when the
+    // caller asked for CUDA; the model itself still runs through VMAFx.
+    const bool use_cuda = !opt.gpu_off && !hdr_model;
+    if (hdr_model && !opt.gpu_off)
+        std::cerr << "warning: HDR model requires host pictures; CUDA picture preallocation disabled\n";
+    if (use_cuda) {
+        VmafCudaConfiguration cuda_cfg{};
+        int cuda_ret = vmaf_cuda_state_init(&cu_state, cuda_cfg);
+        if (cuda_ret != 0) {
+            throw std::runtime_error("CUDA state init failed: " + std::to_string(cuda_ret) +
+                                     " (driver/GPU unavailable)");
+        }
+    }
+    cfg.gpumask = use_cuda ? 0 : ~(uint64_t)0;
+#else
+    cfg.gpumask = ~(uint64_t)0;
+#endif
+
     int ret = vmaf_init(&ctx, cfg);
     if (ret != 0) throw std::runtime_error("vmaf_init failed: " + std::to_string(ret));
+
+#ifdef VMAFX_ENABLE_CUDA
+    if (use_cuda) {
+        ret = vmaf_cuda_import_state(ctx, cu_state);
+        if (ret != 0) {
+            vmaf_close(ctx);
+            vmaf_cuda_state_free(cu_state);
+            throw std::runtime_error("CUDA import state failed: " + std::to_string(ret));
+        }
+        VmafCudaPictureConfiguration pic_cfg{};
+        pic_cfg.pic_params.w = (unsigned)out_w;
+        pic_cfg.pic_params.h = (unsigned)out_h;
+        pic_cfg.pic_params.bpc = (unsigned)bitdepth;
+        pic_cfg.pic_params.pix_fmt = VMAF_PIX_FMT_YUV420P;
+        pic_cfg.pic_prealloc_method = VMAF_CUDA_PICTURE_PREALLOCATION_METHOD_HOST;
+        ret = vmaf_cuda_preallocate_pictures(ctx, pic_cfg);
+        if (ret != 0) {
+            vmaf_close(ctx);
+            vmaf_cuda_state_free(cu_state);
+            throw std::runtime_error("CUDA preallocate pictures failed: " + std::to_string(ret));
+        }
+    }
+#endif
 
     VmafModel *model = nullptr;
     VmafModelConfig mcfg{};
@@ -576,18 +1300,33 @@ static int do_score(const ScoreOptions &opt)
                 throw std::runtime_error("reference and distorted frame counts differ");
 
             VmafPicture ref_pic{}, dist_pic{};
-            ret = vmaf_picture_alloc(&ref_pic, VMAF_PIX_FMT_YUV420P, (unsigned)bitdepth,
-                                     (unsigned)out_w, (unsigned)out_h);
-            if (ret != 0) throw std::runtime_error("picture_alloc(ref) failed");
-            ret = vmaf_picture_alloc(&dist_pic, VMAF_PIX_FMT_YUV420P, (unsigned)bitdepth,
-                                     (unsigned)out_w, (unsigned)out_h);
-            if (ret != 0) {
-                vmaf_picture_unref(&ref_pic);
-                throw std::runtime_error("picture_alloc(dist) failed");
+#ifdef VMAFX_ENABLE_CUDA
+            if (use_cuda) {
+                ret = vmaf_cuda_fetch_preallocated_picture(ctx, &ref_pic);
+                if (ret != 0) throw std::runtime_error("cuda fetch ref failed: " + std::to_string(ret));
+                ret = vmaf_cuda_fetch_preallocated_picture(ctx, &dist_pic);
+                if (ret != 0) {
+                    vmaf_picture_unref(&ref_pic);
+                    throw std::runtime_error("cuda fetch dist failed: " + std::to_string(ret));
+                }
+            } else
+#endif
+            {
+                ret = vmaf_picture_alloc(&ref_pic, VMAF_PIX_FMT_YUV420P, (unsigned)bitdepth,
+                                         (unsigned)out_w, (unsigned)out_h);
+                if (ret != 0) throw std::runtime_error("picture_alloc(ref) failed");
+                ret = vmaf_picture_alloc(&dist_pic, VMAF_PIX_FMT_YUV420P, (unsigned)bitdepth,
+                                         (unsigned)out_w, (unsigned)out_h);
+                if (ret != 0) {
+                    vmaf_picture_unref(&ref_pic);
+                    throw std::runtime_error("picture_alloc(dist) failed");
+                }
             }
             copy_picture(ref_pic, ref_buf);
             copy_picture(dist_pic, dist_buf);
             ret = vmaf_read_pictures(ctx, &ref_pic, &dist_pic, index);
+            vmaf_picture_unref(&ref_pic);
+            vmaf_picture_unref(&dist_pic);
             if (ret != 0) throw std::runtime_error("read_pictures failed at " + std::to_string(index) +
                                                    ": " + std::to_string(ret));
 
@@ -625,11 +1364,18 @@ static int do_score(const ScoreOptions &opt)
         ret = vmaf_score_pooled(ctx, model, VMAF_POOL_METHOD_HARMONIC_MEAN, &hm, 0, index - 1);
         if (ret != 0) throw std::runtime_error("pooled harmonic_mean failed");
 
+#ifdef VMAFX_ENABLE_CUDA
+        const char *backend_name = use_cuda ? "cuda" : "cpu";
+#else
+        const char *backend_name = "cpu";
+#endif
         if (!opt.json.empty()) {
             std::ofstream out(fs::path(opt.json), std::ios::binary);
             if (!out) throw std::runtime_error("cannot open JSON output");
             out << "{\n";
             out << "  \"version\": \"vmafx-score " << kVersion << "\",\n";
+            out << "  \"backend\": \"" << backend_name << "\",\n";
+            out << "  \"decode\": \"" << decode_name << "\",\n";
             out << "  \"model\": \"" << json_escape(to_utf8(opt.model)) << "\",\n";
             out << "  \"width\": " << out_w << ",\n";
             out << "  \"height\": " << out_h << ",\n";
@@ -651,7 +1397,9 @@ static int do_score(const ScoreOptions &opt)
         }
 
         std::cout << "{\"event\":\"result\",\"frames\":" << index
-                  << ",\"mean\":" << std::fixed << std::setprecision(6) << mean
+                  << ",\"backend\":\"" << backend_name
+                  << "\",\"decode\":\"" << decode_name
+                  << "\",\"mean\":" << std::fixed << std::setprecision(6) << mean
                   << ",\"min\":" << mn << ",\"max\":" << mx << ",\"harmonic_mean\":" << hm
                   << ",\"json\":\"" << json_escape(to_utf8(opt.json)) << "\"}" << std::endl;
 
@@ -660,15 +1408,36 @@ static int do_score(const ScoreOptions &opt)
         delete ref_src;
         delete dist_src;
         vmaf_model_destroy(model);
-        vmaf_close(ctx);
+        int close_ret = vmaf_close(ctx);
+#ifdef VMAFX_ENABLE_CUDA
+        if (use_cuda && cu_state && close_ret == 0) vmaf_cuda_state_free(cu_state);
+#endif
         return 0;
     } catch (...) {
         if (ref_src) { ref_src->close(); delete ref_src; }
         if (dist_src) { dist_src->close(); delete dist_src; }
         vmaf_model_destroy(model);
-        vmaf_close(ctx);
+        int close_ret = vmaf_close(ctx);
+#ifdef VMAFX_ENABLE_CUDA
+        if (use_cuda && cu_state && close_ret == 0) vmaf_cuda_state_free(cu_state);
+#endif
         throw;
     }
+}
+
+static int do_score(const ScoreOptions &opt)
+{
+#ifdef VMAFX_ZEROCOPY_CUDA
+    if (opt.decode_cuda && !opt.raw && !opt.gpu_off) {
+        try {
+            return do_score_cuda_zero(opt);
+        } catch (const ZeroCopyUnavailable &e) {
+            std::cerr << "warning: zero-copy CUDA path unavailable: " << e.what()
+                      << "; falling back to pipe decode\n";
+        }
+    }
+#endif
+    return do_score_pipe(opt, opt.raw ? "raw" : "pipe");
 }
 
 // ---------------------------------------------------------------------------
@@ -753,7 +1522,13 @@ static int wmain_impl(int argc, wchar_t **argv)
     std::wstring mode = argv[1];
     if (mode == L"--version") {
         std::cout << "{\"name\":\"vmafx-score\",\"version\":\"" << kVersion
-                  << "\",\"api\":\"libvmaf\",\"hdr\":true}" << std::endl;
+                  << "\",\"api\":\"libvmaf\",\"hdr\":true"
+#ifdef VMAFX_ZEROCOPY_CUDA
+                  << ",\"zerocopy\":true"
+#else
+                  << ",\"zerocopy\":false"
+#endif
+                  << "}" << std::endl;
         return 0;
     }
     if (mode == L"--list-models") {
@@ -787,6 +1562,50 @@ static int wmain_impl(int argc, wchar_t **argv)
                   << ",\"nb_frames\":" << vi.nb_frames << "}" << std::endl;
         return 0;
     }
+    if (mode == L"cuda-info") {
+#if defined(VMAFX_ENABLE_CUDA) && defined(VMAFX_ZEROCOPY_CUDA)
+        VmafxDeviceDesc dd = VMAFX_DEVICE_DESC_INIT;
+        dd.backend = VMAFX_BACKEND_CUDA;
+        dd.index = -1;
+        VmafxDevice *dev = nullptr;
+        VmafxError *err = nullptr;
+        VmafxStatus st = vmafx_device_create(&dd, &dev, &err);
+        if (st == VMAFX_OK) {
+            VmafxDeviceInfo di = VMAFX_DEVICE_INFO_INIT;
+            std::string name;
+            if (vmafx_device_describe(dev, &di, &err) == VMAFX_OK && di.name)
+                name = di.name;
+            if (err) { vmafx_error_free(err); err = nullptr; }
+            std::cout << "{\"cuda\":true,\"zerocopy\":true,\"device\":\""
+                      << json_escape(name) << "\"}" << std::endl;
+            vmafx_device_unref(dev);
+            return 0;
+        }
+        std::string msg = "VMAFx CUDA device init failed";
+        if (err) {
+            const char *text = vmafx_error_message(err);
+            if (text && *text) msg = text;
+            vmafx_error_free(err);
+        }
+        std::cout << "{\"cuda\":false,\"zerocopy\":true,\"error\":\""
+                  << json_escape(msg) << "\"}" << std::endl;
+        return 2;
+#elif defined(VMAFX_ENABLE_CUDA)
+        VmafCudaState *state = nullptr;
+        VmafCudaConfiguration cfg{};
+        int ret = vmaf_cuda_state_init(&state, cfg);
+        if (ret == 0) {
+            std::cout << "{\"cuda\":true,\"zerocopy\":false}" << std::endl;
+            vmaf_cuda_state_free(state);
+            return 0;
+        }
+        std::cout << "{\"cuda\":false,\"error\":" << ret << "}" << std::endl;
+        return 2;
+#else
+        std::cout << "{\"cuda\":false,\"error\":\"cpu build\"}" << std::endl;
+        return 2;
+#endif
+    }
     if (mode != L"score") throw std::runtime_error("unknown mode");
 
     ScoreOptions opt;
@@ -806,6 +1625,13 @@ static int wmain_impl(int argc, wchar_t **argv)
         else if (a == L"--threads") opt.threads = (unsigned)std::stoul(need_value(i, argc, argv));
         else if (a == L"--subsample") opt.subsample = (unsigned)std::stoul(need_value(i, argc, argv));
         else if (a == L"--gpu-off") opt.gpu_off = true;
+        else if (a == L"--decode") {
+            std::wstring v = need_value(i, argc, argv);
+            if (v == L"cuda") opt.decode_cuda = true;
+            else if (v == L"pipe") opt.decode_cuda = false;
+            else throw std::runtime_error("--decode must be cuda or pipe");
+        }
+        else if (a == L"--cuda-device") opt.cuda_device = need_value(i, argc, argv);
         else if (a == L"--scale") {
             std::wstring v = need_value(i, argc, argv);
             auto x = v.find(L'x');
