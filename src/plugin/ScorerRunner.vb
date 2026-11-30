@@ -363,7 +363,6 @@ Public Class ScorerRun
         Dim candidates As New List(Of String)
         candidates.Add(Path.Combine(AssetRoot, "ffmpeg.exe"))
         candidates.Add(Path.Combine(AppContext.BaseDirectory, "ffmpeg.exe"))
-        candidates.Add("C:\PLAN\FFmpeg\ffmpeg.exe")
         For Each p In candidates
             If File.Exists(p) Then Return p
         Next

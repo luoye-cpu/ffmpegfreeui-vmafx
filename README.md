@@ -14,7 +14,7 @@
 | 运行时 | .NET 11 Desktop Runtime（宿主自身要求） |
 | 插件位置 | `FFmpegFreeUI.exe` 同目录下的 `Plugin\VmafxBridge.3fui.dll` |
 | 评分器 | `vmafx-score.exe` + 运行库 + 模型；可内嵌在插件 DLL 中，也可放在 `Plugin\VmafxBridge\` |
-| FFmpeg | 用户自备 `ffmpeg.exe` / `ffprobe.exe`；插件优先读取宿主设置，再查插件目录、宿主目录、`C:\PLAN\FFmpeg`、`PATH` |
+| FFmpeg | 用户自备 `ffmpeg.exe` / `ffprobe.exe`；插件优先读取宿主设置，再查插件目录、宿主目录、`PATH` |
 
 插件按 6.6.5 的 `解析AutoVmaf模型` / `选择同档Vmaf模型` 逻辑选择模型。宿主升级后如果内部接口变化，插件可能需要重新适配。
 
