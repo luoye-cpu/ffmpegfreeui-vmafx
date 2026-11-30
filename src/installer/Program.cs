@@ -242,9 +242,8 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
         {
             var logPath = Environment.GetEnvironmentVariable("VMAFX_INSTALLER_LOG");
             var redirect = string.IsNullOrEmpty(logPath) ? "" : " >> \"" + logPath + "\" 2>&1";
-            var command = "ping 127.0.0.1 -n 5 >nul & echo cleanup-start" + redirect +
-                          " & attrib +h \"" + path + "\"" + redirect +
-                          " & del /f /q /a:h \"" + path + "\"" + redirect +
+            var command = "ping 127.0.0.1 -n 15 >nul & echo cleanup-start" + redirect +
+                          " & del /f /q /a \"" + path + "\"" + redirect +
                           " & echo cleanup-done" + redirect;
             Log("cmd cleanup=" + command);
             var startInfo = new ProcessStartInfo
