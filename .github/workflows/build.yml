@@ -1,0 +1,37 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Clone LakeUI 5.506
+        shell: pwsh
+        run: |
+          git clone https://github.com/Lake1059/LakeUI.git external/LakeUI
+          git -C external/LakeUI checkout 6a1d806a1bcb5cfd99ace5b8450b42cf077b7823
+
+      - name: Build plugin and installer
+        shell: pwsh
+        run: |
+          ./build.ps1 -LakeUIProject "$PWD/external/LakeUI/LakeUI/LakeUI.vbproj"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmafx-bridge
+          path: |
+            artifacts/plugin/VmafxBridge.3fui.dll
+            artifacts/installer/VmafxBridge-Installer.exe

@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net11.0-windows10.0.17763.0</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <RootNamespace>VmafxBridge</RootNamespace>
+    <AssemblyName>VmafxBridge</AssemblyName>
+    <OptionExplicit>On</OptionExplicit>
+    <OptionStrict>Off</OptionStrict>
+    <OptionInfer>On</OptionInfer>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <Deterministic>true</Deterministic>
+    <Platforms>AnyCPU</Platforms>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(LakeUIProject)" Condition="Exists('$(LakeUIProject)')" />
+    <EmbeddedResource Include="$(RuntimeZip)" Condition="'$(RuntimeZip)' != '' And Exists('$(RuntimeZip)')">
+      <LogicalName>VmafxBridge.Runtime.zip</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+</Project>

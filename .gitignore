@@ -1,0 +1,26 @@
+# Build output
+bin/
+obj/
+artifacts/
+dist/
+external/*
+!external/.gitkeep
+
+# IDE
+.vs/
+.vscode/
+*.user
+*.suo
+*.userosscache
+
+# Logs / test scratch
+*.log
+*.tmp
+TestResults/
+installer-test/
+installer-final-test/
+installer-gui-test/
+
+# OS
+Thumbs.db
+.DS_Store
