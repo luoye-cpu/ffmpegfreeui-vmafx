@@ -6,6 +6,14 @@ dist/
 external/*
 !external/.gitkeep
 
+# Local SDK / package-manager caches
+/tools/
+/$tools/
+/cache/
+
+# Locally built installers (release assets, not source)
+/VmafxBridge-Installer-*.exe
+
 # IDE
 .vs/
 .vscode/

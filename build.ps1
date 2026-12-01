@@ -4,6 +4,8 @@ param(
     [string]$Configuration = 'Release',
     [string]$LakeUIProject = '',
     [string]$RuntimeZip = '',
+    [string]$RuntimeArchive = '',
+    [string]$SevenZiprPath = '',
     [string]$ScorerDir = '',
     [switch]$SkipInstaller
 )
@@ -24,7 +26,7 @@ if (-not (Test-Path -LiteralPath $LakeUIProject)) {
 
 New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
 
-# 可选：把评分器目录和模型装配成插件内嵌的运行时 zip。
+# 可选：把评分器目录和模型装配成插件内嵌的 7z（极限压缩、单线程）或 zip。
 if (-not [string]::IsNullOrWhiteSpace($ScorerDir)) {
     if (-not (Test-Path -LiteralPath (Join-Path $ScorerDir 'vmafx-score.exe'))) {
         throw "ScorerDir 中缺少 vmafx-score.exe：$ScorerDir"
@@ -35,14 +37,40 @@ if (-not [string]::IsNullOrWhiteSpace($ScorerDir)) {
     New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null
     Copy-Item -Path (Join-Path $ScorerDir '*') -Destination $runtimeDir -Recurse -Force
     Copy-Item -Path (Join-Path $root 'models\*') -Destination $runtimeDir -Recurse -Force
-    if ([string]::IsNullOrWhiteSpace($RuntimeZip)) {
-        $RuntimeZip = Join-Path $artifacts 'VmafxBridge-runtime.zip'
+
+    if ([string]::IsNullOrWhiteSpace($RuntimeArchive) -and [string]::IsNullOrWhiteSpace($RuntimeZip)) {
+        $RuntimeArchive = Join-Path $artifacts 'VmafxBridge-runtime.7z'
     }
-    if (Test-Path -LiteralPath $RuntimeZip) {
-        Remove-Item -LiteralPath $RuntimeZip -Force
+    if (-not [string]::IsNullOrWhiteSpace($RuntimeArchive)) {
+        if ([string]::IsNullOrWhiteSpace($SevenZiprPath)) {
+            $candidates = @(
+                (Join-Path $root 'tools\7zr.exe'),
+                'C:\Program Files\7-Zip\7zr.exe'
+            )
+            $SevenZiprPath = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        }
+        if ([string]::IsNullOrWhiteSpace($SevenZiprPath) -or -not (Test-Path -LiteralPath $SevenZiprPath)) {
+            throw "找不到 7zr.exe。请把 7zr.exe 放到 tools\7zr.exe，或传入 -SevenZiprPath。"
+        }
+        if (Test-Path -LiteralPath $RuntimeArchive) {
+            Remove-Item -LiteralPath $RuntimeArchive -Force
+        }
+        & $SevenZiprPath a -t7z $RuntimeArchive "$runtimeDir\*" -m0=lzma2 -mx=9 -mmt=1 -ms=on | Out-Host
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $RuntimeArchive)) {
+            throw "7z 极限压缩失败，退出码 $LASTEXITCODE"
+        }
+        Write-Host "runtime archive: $RuntimeArchive"
     }
-    Compress-Archive -Path (Join-Path $runtimeDir '*') -DestinationPath $RuntimeZip -Force
-    Write-Host "runtime zip: $RuntimeZip"
+    else {
+        if ([string]::IsNullOrWhiteSpace($RuntimeZip)) {
+            $RuntimeZip = Join-Path $artifacts 'VmafxBridge-runtime.zip'
+        }
+        if (Test-Path -LiteralPath $RuntimeZip) {
+            Remove-Item -LiteralPath $RuntimeZip -Force
+        }
+        Compress-Archive -Path (Join-Path $runtimeDir '*') -DestinationPath $RuntimeZip -Force
+        Write-Host "runtime zip: $RuntimeZip"
+    }
 }
 
 $pluginArgs = @(
@@ -56,8 +84,15 @@ if (-not [string]::IsNullOrWhiteSpace($RuntimeZip)) {
     }
     $pluginArgs += "-p:RuntimeZip=$RuntimeZip"
 }
-else {
-    Write-Warning "未提供 -RuntimeZip 或 -ScorerDir：插件将不内嵌运行时，安装后需要外部 Plugin\VmafxBridge 目录。"
+if (-not [string]::IsNullOrWhiteSpace($RuntimeArchive)) {
+    if (-not (Test-Path -LiteralPath $RuntimeArchive)) {
+        throw "找不到 RuntimeArchive：$RuntimeArchive"
+    }
+    $pluginArgs += "-p:RuntimeArchive=$RuntimeArchive"
+    $pluginArgs += "-p:SevenZiprPath=$SevenZiprPath"
+}
+if ([string]::IsNullOrWhiteSpace($RuntimeZip) -and [string]::IsNullOrWhiteSpace($RuntimeArchive)) {
+    Write-Warning "未提供 -RuntimeZip/-RuntimeArchive 或 -ScorerDir：插件将不内嵌运行时，安装后需要外部 Plugin\VmafxBridge 目录。"
 }
 & dotnet @pluginArgs
 if ($LASTEXITCODE -ne 0) { throw "插件构建失败，退出码 $LASTEXITCODE" }

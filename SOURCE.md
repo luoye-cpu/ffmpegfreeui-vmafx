@@ -22,7 +22,7 @@
 
 ## 二进制对应源码
 
-如果发布 `vmafx-score.exe`、`libvmafx-1.dll`、`libvmaf-3.dll`、`libzimg-2.dll` 或内嵌运行时 zip，请在 Release Notes 中写明：
+如果发布 `vmafx-score.exe`、`libvmafx-1.dll`、`libvmaf-3.dll`、`libzimg-2.dll` 或内嵌运行时 7z，请在 Release Notes 中写明：
 
 1. 使用的 VMAFx/VMAF commit 和补丁；
 2. `vmafx-score.exe` 的完整源码位置（本仓库 `src/vmafx-score`）；

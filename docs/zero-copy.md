@@ -1,5 +1,7 @@
 # 零拷贝 CUDA 评分路径
 
+> Intel SYCL / AMD HIP 后端见 [`backends.md`](backends.md)。它们当前是主机解码 + GPU 上传，不复用本文的 CUDA 设备帧零拷贝链路。
+
 ## 目标
 
 `vmafx-score-cuda-zc.exe` 把 FFmpeg CUDA 解码得到的设备帧直接导入 VMAFx，避免：

@@ -29,9 +29,10 @@ Public Class VmafxNativeHostPanel
     Private _refreshButton As ModernButton
     Private _loaded As Boolean
     Private _refreshing As Boolean
-    Private _cudaChecked As Boolean
-    Private _cudaOk As Boolean
-    Private _cudaError As String
+    Private ReadOnly _backendChecked As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+    Private ReadOnly _backendReady As New Dictionary(Of String, Boolean)(StringComparer.OrdinalIgnoreCase)
+    Private ReadOnly _backendErrors As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
+    Private ReadOnly _backendDevices As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
 
     Public Sub New()
         InitializeUi()
@@ -93,7 +94,7 @@ Public Class VmafxNativeHostPanel
             .DropDownPadding = New Padding(10),
             .DropDownItemHeight = 32
         }
-        _gpuCombo.Items.AddRange({"自动", "CPU", "CUDA"})
+        _gpuCombo.Items.AddRange({"自动", "CPU", "NVIDIA CUDA", "Intel SYCL", "AMD HIP"})
         _gpuCombo.SelectedIndex = 0
         AddHandler _gpuCombo.SelectedIndexChanged, AddressOf GpuSelectionChanged
 
@@ -173,20 +174,20 @@ Public Class VmafxNativeHostPanel
             form.Show()
 
             _runner = New NativeQualityRunner(form, Function() _gpuCombo.SelectedIndex,
-                                              Function() If(_cudaChecked, _cudaOk, ScorerRun.CudaScorerAvailable),
+                                              Function(backend) BackendReady(backend),
                                               AddressOf SetHint)
             _runner.Attach()
 
-            _gpuHint.Text = "VMAFx 评分器已接管原生评测入口；正在检测 CUDA…"
+            _gpuHint.Text = "VMAFx 评分器已接管原生评测入口；正在检测 GPU 后端…"
             _gpuHint.ForeColor = MutedColor
-            BeginInvoke(New Action(AddressOf StartInitialCudaRefresh))
+            BeginInvoke(New Action(AddressOf StartInitialBackendRefresh))
         Catch ex As Exception
             ShowEmbedError("原生质量评测页嵌入失败：" & ex.ToString())
         End Try
     End Sub
 
-    Private Sub StartInitialCudaRefresh()
-        Dim ignored = RefreshCudaStatusAsync()
+    Private Sub StartInitialBackendRefresh()
+        Dim ignored = RefreshBackendStatusAsync()
     End Sub
 
     Private Sub SetHint(text As String, color As Color)
@@ -238,68 +239,152 @@ Public Class VmafxNativeHostPanel
     End Sub
 
     Private Sub RefreshCudaClicked(sender As Object, e As EventArgs)
-        Dim ignored = RefreshCudaStatusAsync()
+        Dim ignored = RefreshBackendStatusAsync()
     End Sub
 
-    Private Async Function RefreshCudaStatusAsync() As Task
+    Private Async Function RefreshBackendStatusAsync() As Task
         If _nativeForm Is Nothing OrElse _refreshing Then Return
         _refreshing = True
         _refreshButton.Enabled = False
-        _gpuHint.Text = "正在检测 VMAFx CUDA 评分器…"
+        _gpuCombo.Enabled = False
+        _gpuHint.Text = "正在检测 VMAFx GPU 评分器…"
         _gpuHint.ForeColor = MutedColor
         Try
             Await Task.Yield()
-            Dim err As String = ""
-            _cudaOk = ScorerRun.CheckCuda(err)
-            _cudaError = err
-            _cudaChecked = True
-            UpdateCudaHint()
+            _backendChecked.Clear()
+            _backendReady.Clear()
+            _backendErrors.Clear()
+            _backendDevices.Clear()
+            For Each backend In {ScorerRun.BackendCuda, ScorerRun.BackendSycl, ScorerRun.BackendHip}
+                If Not ScorerRun.BackendScorerAvailable(backend) Then
+                    _backendChecked.Add(backend)
+                    _backendReady(backend) = False
+                    _backendErrors(backend) = "未安装 " & BackendLabel(backend) & " 评分器"
+                    Continue For
+                End If
+                Dim device As String = ""
+                Dim err As String = ""
+                Dim ok = ScorerRun.CheckBackend(backend, device, err)
+                _backendChecked.Add(backend)
+                _backendReady(backend) = ok
+                _backendErrors(backend) = err
+                _backendDevices(backend) = device
+            Next
+            UpdateBackendHint()
         Finally
             _refreshing = False
             _refreshButton.Enabled = True
+            _gpuCombo.Enabled = True
         End Try
     End Function
 
-    Private Sub UpdateCudaHint()
-        Dim fileReady = ScorerRun.CudaScorerAvailable
-        If _gpuCombo.SelectedIndex = 2 AndAlso Not _cudaOk Then
-            _gpuHint.Text = If(fileReady,
-                "VMAFx CUDA 评分器初始化失败：" & FirstLine(_cudaError),
-                "VMAFx CUDA 评分器未安装：需要 runtime\cuda\vmafx-score-cuda-zc.exe。")
-            _gpuHint.ForeColor = Color.IndianRed
-        ElseIf _cudaOk Then
-            _runner?.UpdateModelHint()
-        ElseIf fileReady AndAlso Not _cudaChecked Then
-            _runner?.UpdateModelHint()
-        Else
-            _gpuHint.Text = "未检测到可用的 VMAFx CUDA 评分器，自动模式使用 CPU 评分器。"
+    Private Sub UpdateBackendHint()
+        Dim selected = SelectedGpuBackend()
+        If selected = ScorerRun.BackendCpu Then
+            _gpuHint.Text = "已选择 VMAFx CPU 评分器。"
             _gpuHint.ForeColor = MutedColor
+            Return
+        End If
+
+        If selected <> "" Then
+            If Not ScorerRun.BackendScorerAvailable(selected) Then
+                _gpuHint.Text = "未安装 " & BackendLabel(selected) & " 评分器。"
+                _gpuHint.ForeColor = Color.IndianRed
+            ElseIf _backendChecked.Contains(selected) AndAlso Not _backendReady(selected) Then
+                _gpuHint.Text = BackendLabel(selected) & " 初始化失败：" & FirstLine(_backendErrors(selected))
+                _gpuHint.ForeColor = Color.IndianRed
+            Else
+                Dim detail = ""
+                _backendDevices.TryGetValue(selected, detail)
+                _gpuHint.Text = "已选择 VMAFx " & BackendStatusLabel(selected) & " 评分器" &
+                                If(String.IsNullOrWhiteSpace(detail), "", " · " & detail)
+                _gpuHint.ForeColor = GoodColor
+            End If
+            Return
+        End If
+
+        Dim readyBackend = FirstReadyBackend()
+        If readyBackend = "" Then
+            _gpuHint.Text = "未检测到可用的 VMAFx GPU 评分器，自动模式使用 CPU 评分器。"
+            _gpuHint.ForeColor = MutedColor
+        Else
+            Dim device = ""
+            _backendDevices.TryGetValue(readyBackend, device)
+            _gpuHint.Text = "自动模式：" & BackendStatusLabel(readyBackend) &
+                            If(String.IsNullOrWhiteSpace(device), "", " · " & device)
+            _gpuHint.ForeColor = GoodColor
         End If
     End Sub
 
     Private Sub GpuSelectionChanged(sender As Object, e As EventArgs)
         If _nativeForm Is Nothing Then Return
-        If _gpuCombo.SelectedIndex = 2 AndAlso (Not ScorerRun.CudaScorerAvailable OrElse (_cudaChecked AndAlso Not _cudaOk)) Then
-            _gpuHint.Text = If(Not ScorerRun.CudaScorerAvailable,
-                "VMAFx CUDA 评分器未安装：需要 runtime\cuda\vmafx-score-cuda-zc.exe；当前使用 CPU 评分器。",
-                "VMAFx CUDA 初始化失败：" & FirstLine(_cudaError))
+        Dim selected = SelectedGpuBackend()
+        If selected <> "" AndAlso _backendChecked.Contains(selected) AndAlso Not _backendReady(selected) Then
+            If Not ScorerRun.BackendScorerAvailable(selected) Then
+                ' Keep the requested backend visible so the missing runtime is
+                ' not silently replaced by "自动"; scoring falls back to CPU.
+                _gpuHint.Text = "未安装 " & BackendLabel(selected) & " 评分器；评测将回退 CPU。"
+                _gpuHint.ForeColor = Color.IndianRed
+                Return
+            End If
+            _gpuHint.Text = BackendLabel(selected) & " 初始化失败：" & FirstLine(_backendErrors(selected))
             _gpuHint.ForeColor = Color.IndianRed
             _gpuCombo.SelectedIndex = 0
             Return
         End If
+        UpdateBackendHint()
+    End Sub
 
+    Private Function SelectedGpuBackend() As String
         Select Case _gpuCombo.SelectedIndex
             Case 1
-                _gpuHint.Text = "已选择 VMAFx CPU 评分器。"
-                _gpuHint.ForeColor = MutedColor
+                Return ScorerRun.BackendCpu
             Case 2
-                _gpuHint.Text = "已选择 VMAFx CUDA 评分器。"
-                _gpuHint.ForeColor = GoodColor
+                Return ScorerRun.BackendCuda
+            Case 3
+                Return ScorerRun.BackendSycl
+            Case 4
+                Return ScorerRun.BackendHip
             Case Else
-                UpdateCudaHint()
+                Return ""
         End Select
-        _runner?.UpdateModelHint()
-    End Sub
+    End Function
+
+    Private Function BackendReady(backend As String) As Boolean
+        If String.IsNullOrWhiteSpace(backend) Then Return False
+        Return _backendChecked.Contains(backend) AndAlso _backendReady(backend)
+    End Function
+
+    Private Function FirstReadyBackend() As String
+        For Each backend In {ScorerRun.BackendCuda, ScorerRun.BackendSycl, ScorerRun.BackendHip}
+            If BackendReady(backend) Then Return backend
+        Next
+        Return ""
+    End Function
+
+    Private Shared Function BackendLabel(backend As String) As String
+        Select Case If(backend, "").Trim().ToLowerInvariant()
+            Case ScorerRun.BackendCuda
+                Return "NVIDIA CUDA"
+            Case ScorerRun.BackendSycl
+                Return "Intel SYCL"
+            Case ScorerRun.BackendHip
+                Return "AMD HIP"
+            Case ScorerRun.BackendCpu
+                Return "CPU"
+            Case Else
+                Return "自动"
+        End Select
+    End Function
+
+    Private Shared Function BackendStatusLabel(backend As String) As String
+        If String.Equals(backend, ScorerRun.BackendCuda, StringComparison.OrdinalIgnoreCase) AndAlso
+           String.Equals(ScorerRun.ScorerPathFor(backend), ScorerRun.ZeroCopyScorerPath,
+                         StringComparison.OrdinalIgnoreCase) Then
+            Return "零拷贝 CUDA"
+        End If
+        Return BackendLabel(backend)
+    End Function
 
     Private Shared Function FirstLine(text As String) As String
         If String.IsNullOrWhiteSpace(text) Then Return "未知错误"

@@ -3,7 +3,7 @@
     <!-- 默认把 LakeUI 克隆到 external/LakeUI；也可以在命令行传 -p:LakeUIProject=... -->
     <LakeUIProject Condition="'$(LakeUIProject)' == ''">$(MSBuildThisFileDirectory)external\LakeUI\LakeUI\LakeUI.vbproj</LakeUIProject>
     <!-- 运行时资源包；没有时插件仍可编译，但首次运行需要外部 Plugin/VmafxBridge 目录。 -->
-    <RuntimeZip Condition="'$(RuntimeZip)' == ''">$(MSBuildThisFileDirectory)artifacts\VmafxBridge-runtime.zip</RuntimeZip>
+    <RuntimeZip Condition="'$(RuntimeZip)' == '' And '$(RuntimeArchive)' == ''">$(MSBuildThisFileDirectory)artifacts\VmafxBridge-runtime.zip</RuntimeZip>
     <!-- 安装器内嵌的插件 DLL；由 build.ps1 先生成。 -->
     <PluginDllPath Condition="'$(PluginDllPath)' == ''">$(MSBuildThisFileDirectory)artifacts\plugin\VmafxBridge.3fui.dll</PluginDllPath>
   </PropertyGroup>

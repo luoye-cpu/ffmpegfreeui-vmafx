@@ -13,6 +13,7 @@
 
 #define NOMINMAX
 #include <windows.h>
+#include <stdlib.h>
 
 #include <libvmaf/libvmaf.h>
 #include <libvmaf/model.h>
@@ -20,13 +21,21 @@
 #ifdef VMAFX_ENABLE_CUDA
 #include <libvmaf/libvmaf_cuda.h>
 #endif
-#ifdef VMAFX_ZEROCOPY_CUDA
+#ifdef VMAFX_ENABLE_SYCL
+#include <libvmaf/libvmaf_sycl.h>
+#endif
+#ifdef VMAFX_ENABLE_HIP
+#include <libvmaf/libvmaf_hip.h>
+#endif
+#if defined(VMAFX_ZEROCOPY_CUDA)
 #include <vmafx/vmafx.h>
 #include <vmafx/device.h>
 #include <vmafx/frame.h>
 #include <vmafx/context.h>
 #include <vmafx/model.h>
 #include <vmafx/score.h>
+#endif
+#ifdef VMAFX_ZEROCOPY_CUDA
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -56,6 +65,16 @@ extern "C" {
 namespace fs = std::filesystem;
 
 static const char *kVersion = "0.2.0";
+
+#if defined(VMAFX_ENABLE_SYCL)
+static const char *kGpuBackend = "sycl";
+#elif defined(VMAFX_ENABLE_HIP)
+static const char *kGpuBackend = "hip";
+#elif defined(VMAFX_ENABLE_CUDA)
+static const char *kGpuBackend = "cuda";
+#else
+static const char *kGpuBackend = "cpu";
+#endif
 
 // ---------------------------------------------------------------------------
 // UTF-8 / wide helpers
@@ -463,6 +482,7 @@ struct ScoreOptions {
     unsigned subsample = 0;
     bool gpu_off = false;
     bool decode_cuda = false;
+    std::string backend;
     std::wstring cuda_device = L"0";
     int scale_w = 0, scale_h = 0;
     std::wstring trim_start, trim_dur;
@@ -1200,38 +1220,69 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
     cfg.n_subsample = opt.subsample;
     cfg.cpumask = 0;
 
-#ifdef VMAFX_ENABLE_CUDA
-    VmafCudaState *cu_state = nullptr;
+#if defined(VMAFX_ENABLE_CUDA) || defined(VMAFX_ENABLE_SYCL) || defined(VMAFX_ENABLE_HIP)
     // HDR-VMAF's host-side conversion_target cannot consume preallocated
-    // device pictures.  Keep HDR scoring on host pictures even when the
-    // caller asked for CUDA; the model itself still runs through VMAFx.
-    const bool use_cuda = !opt.gpu_off && !hdr_model;
+    // device pictures. Keep HDR scoring on host pictures; the model itself
+    // still runs through VMAFx.
+#if defined(VMAFX_ENABLE_CUDA)
+    VmafCudaState *gpu_state = nullptr;
+#elif defined(VMAFX_ENABLE_SYCL)
+    VmafSyclState *gpu_state = nullptr;
+#else
+    VmafHipState *gpu_state = nullptr;
+#endif
+    const bool use_gpu = !opt.gpu_off && !hdr_model;
     if (hdr_model && !opt.gpu_off)
-        std::cerr << "warning: HDR model requires host pictures; CUDA picture preallocation disabled\n";
-    if (use_cuda) {
-        VmafCudaConfiguration cuda_cfg{};
-        int cuda_ret = vmaf_cuda_state_init(&cu_state, cuda_cfg);
-        if (cuda_ret != 0) {
-            throw std::runtime_error("CUDA state init failed: " + std::to_string(cuda_ret) +
-                                     " (driver/GPU unavailable)");
+        std::cerr << "warning: HDR model requires host pictures; GPU picture preallocation disabled\n";
+    if (use_gpu) {
+#if defined(VMAFX_ENABLE_CUDA)
+        VmafCudaConfiguration gpu_cfg{};
+        int gpu_ret = vmaf_cuda_state_init(&gpu_state, gpu_cfg);
+#elif defined(VMAFX_ENABLE_SYCL)
+        VmafSyclConfiguration gpu_cfg{-1, 0};
+        int gpu_ret = vmaf_sycl_state_init(&gpu_state, gpu_cfg);
+#else
+        VmafHipConfiguration gpu_cfg{-1, 0};
+        int gpu_ret = vmaf_hip_state_init(&gpu_state, gpu_cfg);
+#endif
+        if (gpu_ret != 0) {
+            throw std::runtime_error(std::string(kGpuBackend) +
+                                     " state init failed: " + std::to_string(gpu_ret) +
+                                     " (driver/GPU or backend support unavailable)");
         }
     }
-    cfg.gpumask = use_cuda ? 0 : ~(uint64_t)0;
+    cfg.gpumask = use_gpu ? 0 : ~(uint64_t)0;
 #else
+    const bool use_gpu = false;
     cfg.gpumask = ~(uint64_t)0;
 #endif
 
     int ret = vmaf_init(&ctx, cfg);
     if (ret != 0) throw std::runtime_error("vmaf_init failed: " + std::to_string(ret));
 
-#ifdef VMAFX_ENABLE_CUDA
-    if (use_cuda) {
-        ret = vmaf_cuda_import_state(ctx, cu_state);
+#if defined(VMAFX_ENABLE_CUDA) || defined(VMAFX_ENABLE_SYCL) || defined(VMAFX_ENABLE_HIP)
+    if (use_gpu) {
+#if defined(VMAFX_ENABLE_CUDA)
+        ret = vmaf_cuda_import_state(ctx, gpu_state);
+#elif defined(VMAFX_ENABLE_SYCL)
+        ret = vmaf_sycl_import_state(ctx, gpu_state);
+#else
+        ret = vmaf_hip_import_state(ctx, gpu_state);
+#endif
         if (ret != 0) {
             vmaf_close(ctx);
-            vmaf_cuda_state_free(cu_state);
-            throw std::runtime_error("CUDA import state failed: " + std::to_string(ret));
+#if defined(VMAFX_ENABLE_CUDA)
+            vmaf_cuda_state_free(gpu_state);
+#elif defined(VMAFX_ENABLE_SYCL)
+            vmaf_sycl_state_free(&gpu_state);
+#else
+            vmaf_hip_state_free(&gpu_state);
+#endif
+            throw std::runtime_error(std::string(kGpuBackend) +
+                                     " import state failed: " + std::to_string(ret));
         }
+
+#if defined(VMAFX_ENABLE_CUDA)
         VmafCudaPictureConfiguration pic_cfg{};
         pic_cfg.pic_params.w = (unsigned)out_w;
         pic_cfg.pic_params.h = (unsigned)out_h;
@@ -1241,9 +1292,15 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
         ret = vmaf_cuda_preallocate_pictures(ctx, pic_cfg);
         if (ret != 0) {
             vmaf_close(ctx);
-            vmaf_cuda_state_free(cu_state);
+            vmaf_cuda_state_free(gpu_state);
             throw std::runtime_error("CUDA preallocate pictures failed: " + std::to_string(ret));
         }
+#endif
+        // SYCL and HIP intentionally use vmaf_picture_alloc() host pictures.
+        // The SYCL HOST-USM pool is caller-writable, but its pictures carry a
+        // SYCL buffer type that the VMAFx frame bridge adopts as CPU memory;
+        // the engine then rejects them at the first submit. Plain host
+        // pictures take the supported upload path instead.
     }
 #endif
 
@@ -1300,14 +1357,14 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
                 throw std::runtime_error("reference and distorted frame counts differ");
 
             VmafPicture ref_pic{}, dist_pic{};
-#ifdef VMAFX_ENABLE_CUDA
-            if (use_cuda) {
+#if defined(VMAFX_ENABLE_CUDA)
+            if (use_gpu) {
                 ret = vmaf_cuda_fetch_preallocated_picture(ctx, &ref_pic);
-                if (ret != 0) throw std::runtime_error("cuda fetch ref failed: " + std::to_string(ret));
+                if (ret != 0) throw std::runtime_error("gpu fetch ref failed: " + std::to_string(ret));
                 ret = vmaf_cuda_fetch_preallocated_picture(ctx, &dist_pic);
                 if (ret != 0) {
                     vmaf_picture_unref(&ref_pic);
-                    throw std::runtime_error("cuda fetch dist failed: " + std::to_string(ret));
+                    throw std::runtime_error("gpu fetch dist failed: " + std::to_string(ret));
                 }
             } else
 #endif
@@ -1364,8 +1421,8 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
         ret = vmaf_score_pooled(ctx, model, VMAF_POOL_METHOD_HARMONIC_MEAN, &hm, 0, index - 1);
         if (ret != 0) throw std::runtime_error("pooled harmonic_mean failed");
 
-#ifdef VMAFX_ENABLE_CUDA
-        const char *backend_name = use_cuda ? "cuda" : "cpu";
+#if defined(VMAFX_ENABLE_CUDA) || defined(VMAFX_ENABLE_SYCL) || defined(VMAFX_ENABLE_HIP)
+        const char *backend_name = use_gpu ? kGpuBackend : "cpu";
 #else
         const char *backend_name = "cpu";
 #endif
@@ -1409,8 +1466,16 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
         delete dist_src;
         vmaf_model_destroy(model);
         int close_ret = vmaf_close(ctx);
-#ifdef VMAFX_ENABLE_CUDA
-        if (use_cuda && cu_state && close_ret == 0) vmaf_cuda_state_free(cu_state);
+#if defined(VMAFX_ENABLE_CUDA) || defined(VMAFX_ENABLE_SYCL) || defined(VMAFX_ENABLE_HIP)
+        if (use_gpu && gpu_state && close_ret == 0) {
+#if defined(VMAFX_ENABLE_CUDA)
+            vmaf_cuda_state_free(gpu_state);
+#elif defined(VMAFX_ENABLE_SYCL)
+            vmaf_sycl_state_free(&gpu_state);
+#else
+            vmaf_hip_state_free(&gpu_state);
+#endif
+        }
 #endif
         return 0;
     } catch (...) {
@@ -1418,8 +1483,16 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
         if (dist_src) { dist_src->close(); delete dist_src; }
         vmaf_model_destroy(model);
         int close_ret = vmaf_close(ctx);
-#ifdef VMAFX_ENABLE_CUDA
-        if (use_cuda && cu_state && close_ret == 0) vmaf_cuda_state_free(cu_state);
+#if defined(VMAFX_ENABLE_CUDA) || defined(VMAFX_ENABLE_SYCL) || defined(VMAFX_ENABLE_HIP)
+        if (use_gpu && gpu_state && close_ret == 0) {
+#if defined(VMAFX_ENABLE_CUDA)
+            vmaf_cuda_state_free(gpu_state);
+#elif defined(VMAFX_ENABLE_SYCL)
+            vmaf_sycl_state_free(&gpu_state);
+#else
+            vmaf_hip_state_free(&gpu_state);
+#endif
+        }
 #endif
         throw;
     }
@@ -1522,7 +1595,8 @@ static int wmain_impl(int argc, wchar_t **argv)
     std::wstring mode = argv[1];
     if (mode == L"--version") {
         std::cout << "{\"name\":\"vmafx-score\",\"version\":\"" << kVersion
-                  << "\",\"api\":\"libvmaf\",\"hdr\":true"
+                  << "\",\"api\":\"libvmaf\",\"backend\":\"" << kGpuBackend
+                  << "\",\"hdr\":true"
 #ifdef VMAFX_ZEROCOPY_CUDA
                   << ",\"zerocopy\":true"
 #else
@@ -1562,8 +1636,8 @@ static int wmain_impl(int argc, wchar_t **argv)
                   << ",\"nb_frames\":" << vi.nb_frames << "}" << std::endl;
         return 0;
     }
-    if (mode == L"cuda-info") {
-#if defined(VMAFX_ENABLE_CUDA) && defined(VMAFX_ZEROCOPY_CUDA)
+    if (mode == L"gpu-info" || mode == L"cuda-info") {
+#if defined(VMAFX_ZEROCOPY_CUDA)
         VmafxDeviceDesc dd = VMAFX_DEVICE_DESC_INIT;
         dd.backend = VMAFX_BACKEND_CUDA;
         dd.index = -1;
@@ -1576,8 +1650,9 @@ static int wmain_impl(int argc, wchar_t **argv)
             if (vmafx_device_describe(dev, &di, &err) == VMAFX_OK && di.name)
                 name = di.name;
             if (err) { vmafx_error_free(err); err = nullptr; }
-            std::cout << "{\"cuda\":true,\"zerocopy\":true,\"device\":\""
-                      << json_escape(name) << "\"}" << std::endl;
+            std::cout << "{\"backend\":\"cuda\",\"available\":true,\"device\":\""
+                      << json_escape(name) << "\",\"cuda\":true,\"zerocopy\":true}"
+                      << std::endl;
             vmafx_device_unref(dev);
             return 0;
         }
@@ -1587,22 +1662,50 @@ static int wmain_impl(int argc, wchar_t **argv)
             if (text && *text) msg = text;
             vmafx_error_free(err);
         }
-        std::cout << "{\"cuda\":false,\"zerocopy\":true,\"error\":\""
-                  << json_escape(msg) << "\"}" << std::endl;
+        std::cout << "{\"backend\":\"cuda\",\"available\":false,\"cuda\":false,"
+                  << "\"error\":\"" << json_escape(msg) << "\"}" << std::endl;
         return 2;
 #elif defined(VMAFX_ENABLE_CUDA)
         VmafCudaState *state = nullptr;
         VmafCudaConfiguration cfg{};
         int ret = vmaf_cuda_state_init(&state, cfg);
         if (ret == 0) {
-            std::cout << "{\"cuda\":true,\"zerocopy\":false}" << std::endl;
+            std::cout << "{\"backend\":\"cuda\",\"available\":true,\"cuda\":true,"
+                      << "\"zerocopy\":false,\"device\":\"CUDA device\"}" << std::endl;
             vmaf_cuda_state_free(state);
             return 0;
         }
-        std::cout << "{\"cuda\":false,\"error\":" << ret << "}" << std::endl;
+        std::cout << "{\"backend\":\"cuda\",\"available\":false,\"cuda\":false,"
+                  << "\"error\":\"CUDA state init failed: " << ret << "\"}" << std::endl;
+        return 2;
+#elif defined(VMAFX_ENABLE_SYCL)
+        VmafSyclState *state = nullptr;
+        VmafSyclConfiguration cfg{-1, 0};
+        int ret = vmaf_sycl_state_init(&state, cfg);
+        if (ret == 0) {
+            std::cout << "{\"backend\":\"sycl\",\"available\":true,\"zerocopy\":false,"
+                      << "\"device\":\"Intel SYCL device\"}" << std::endl;
+            vmaf_sycl_state_free(&state);
+            return 0;
+        }
+        std::cout << "{\"backend\":\"sycl\",\"available\":false,"
+                  << "\"error\":\"SYCL state init failed: " << ret << "\"}" << std::endl;
+        return 2;
+#elif defined(VMAFX_ENABLE_HIP)
+        VmafHipState *state = nullptr;
+        VmafHipConfiguration cfg{-1, 0};
+        int ret = vmaf_hip_state_init(&state, cfg);
+        if (ret == 0) {
+            std::cout << "{\"backend\":\"hip\",\"available\":true,\"zerocopy\":false,"
+                      << "\"device\":\"AMD HIP device\"}" << std::endl;
+            vmaf_hip_state_free(&state);
+            return 0;
+        }
+        std::cout << "{\"backend\":\"hip\",\"available\":false,"
+                  << "\"error\":\"HIP state init failed: " << ret << "\"}" << std::endl;
         return 2;
 #else
-        std::cout << "{\"cuda\":false,\"error\":\"cpu build\"}" << std::endl;
+        std::cout << "{\"backend\":\"cpu\",\"available\":false,\"error\":\"cpu build\"}" << std::endl;
         return 2;
 #endif
     }
@@ -1625,6 +1728,12 @@ static int wmain_impl(int argc, wchar_t **argv)
         else if (a == L"--threads") opt.threads = (unsigned)std::stoul(need_value(i, argc, argv));
         else if (a == L"--subsample") opt.subsample = (unsigned)std::stoul(need_value(i, argc, argv));
         else if (a == L"--gpu-off") opt.gpu_off = true;
+        else if (a == L"--backend") {
+            std::wstring v = need_value(i, argc, argv);
+            if (v != L"auto" && v != L"cpu" && v != L"cuda" && v != L"sycl" && v != L"hip")
+                throw std::runtime_error("--backend must be auto, cpu, cuda, sycl or hip");
+            opt.backend = to_utf8(v);
+        }
         else if (a == L"--decode") {
             std::wstring v = need_value(i, argc, argv);
             if (v == L"cuda") opt.decode_cuda = true;
@@ -1659,6 +1768,15 @@ static int wmain_impl(int argc, wchar_t **argv)
 
 int wmain(int argc, wchar_t **argv)
 {
+#if defined(VMAFX_ENABLE_SYCL) && defined(_WIN32)
+    // Intel Level Zero is the backend whose SYCL Graph extension supports the
+    // feature kernels. The Windows OpenCL backend advertises the device but
+    // rejects graph_submit with "opencl backend is not supported by SYCL Graph
+    // extension"; allow only Level Zero before the state is created.
+    // (SYCL_DEVICE_ALLOWLIST is the selector this runtime still honours;
+    // SYCL_DEVICE_FILTER is ignored by oneAPI 2026.)
+    _putenv_s("SYCL_DEVICE_ALLOWLIST", "BackendName:level_zero");
+#endif
     try {
         return wmain_impl(argc, argv);
     } catch (const std::exception &e) {

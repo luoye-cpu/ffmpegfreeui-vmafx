@@ -171,6 +171,7 @@ internal static class Program
     {
         var directories = new[]
         {
+            AppContext.BaseDirectory,
             Path.GetTempPath(),
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
         };
@@ -222,7 +223,7 @@ internal static class Program
 
     private const string CleanupScript = """
 param([Parameter(Mandatory=$true)][string]$Target)
-for ($i = 0; $i -lt 60; $i++) {
+for ($i = 0; $i -lt 180; $i++) {
     try {
         if (Test-Path -LiteralPath $Target) {
             try { (Get-Item -LiteralPath $Target -Force).Attributes = [System.IO.FileAttributes]::Normal } catch {}

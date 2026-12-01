@@ -17,7 +17,7 @@ Public Class NativeQualityRunner
 
     Private ReadOnly _form As Form
     Private ReadOnly _backendIndex As Func(Of Integer)
-    Private ReadOnly _cudaReady As Func(Of Boolean)
+    Private ReadOnly _gpuReady As Func(Of String, Boolean)
     Private ReadOnly _hint As Action(Of String, Color)
 
     Private _list As Object
@@ -33,10 +33,10 @@ Public Class NativeQualityRunner
     Private _models As List(Of ModelInfo)
     Private _lastError As String
 
-    Public Sub New(form As Form, backendIndex As Func(Of Integer), cudaReady As Func(Of Boolean), hint As Action(Of String, Color))
+    Public Sub New(form As Form, backendIndex As Func(Of Integer), gpuReady As Func(Of String, Boolean), hint As Action(Of String, Color))
         _form = form
         _backendIndex = backendIndex
-        _cudaReady = cudaReady
+        _gpuReady = gpuReady
         _hint = hint
     End Sub
 
@@ -84,17 +84,20 @@ Public Class NativeQualityRunner
 
         Dim modelInfo = FindModel(modelPath)
         If modelInfo IsNot Nothing AndAlso modelInfo.Hdr Then
-            _hint("HDR-VMAF 需要主机帧转换，将使用 VMAFx 主机评测路径（零拷贝不适用于 HDR）。", Color.Gray)
+            _hint("HDR-VMAF 需要主机帧转换，将使用 VMAFx 主机评测路径（GPU 零拷贝不适用于 HDR）。", Color.Gray)
             Return
         End If
 
-        If CudaUsable() Then
-            Dim zeroCopySelected = String.Equals(ScorerRun.CudaScorerPath, ScorerRun.ZeroCopyScorerPath,
-                                                 StringComparison.OrdinalIgnoreCase)
-            Dim mode = If(zeroCopySelected, "VMAFx 零拷贝 CUDA", "VMAFx CUDA")
-            _hint(mode & " 已接管 SDR 评测入口（V0/V1）；HDR 模型自动走主机路径。", Color.YellowGreen)
-        Else
+        Dim backend = ResolveBackend(modelInfo)
+        If backend = ScorerRun.BackendCpu Then
             _hint("VMAFx CPU 评分器已接管原生评测入口。", Color.Gray)
+        Else
+            Dim zeroCopy = String.Equals(ScorerRun.ScorerPathFor(backend), ScorerRun.ZeroCopyScorerPath,
+                                         StringComparison.OrdinalIgnoreCase)
+            Dim mode = If(backend = ScorerRun.BackendCuda,
+                          If(zeroCopy, "零拷贝 CUDA", "CUDA"),
+                          BackendLabel(backend))
+            _hint("VMAFx " & mode & " 已接管 SDR 评测入口（V0/V1）；HDR 模型自动走主机路径。", Color.YellowGreen)
         End If
     End Sub
 
@@ -254,8 +257,9 @@ Public Class NativeQualityRunner
 
         Dim modelInfo = FindModel(modelPath)
         Dim backend = ResolveBackend(modelInfo)
-        If backend = ScorerRun.BackendCuda AndAlso Not CudaUsable() Then
-            _hint("VMAFx CUDA 评分器不可用：需要 NVIDIA GPU、runtime\cuda\vmafx-score-cuda-zc.exe 与 libvmafx-1.dll。", Color.IndianRed)
+        If backend <> ScorerRun.BackendCpu AndAlso Not GpuUsable(backend) Then
+            _hint("VMAFx " & BackendLabel(backend) & " 评分器不可用：请检查 runtime 后端目录、驱动与设备。",
+                  Color.IndianRed)
             Return
         End If
 
@@ -270,8 +274,7 @@ Public Class NativeQualityRunner
         _cancelRequested = False
         _lastError = ""
         TryInvoke("设置运行状态", True)
-        _hint("VMAFx " & If(backend = ScorerRun.BackendCuda,
-                           If(zeroCopy, "零拷贝 CUDA", "CUDA"), "CPU") & " 评分中…", Color.YellowGreen)
+        _hint("VMAFx " & BackendModeLabel(backend, zeroCopy) & " 评分中…", Color.YellowGreen)
 
         Dim startText = If(_startTimeBox?.Text, "").Trim()
         Dim durationText = If(_durationBox?.Text, "").Trim()
@@ -279,7 +282,7 @@ Public Class NativeQualityRunner
         Try
             For Each item In ListItems().Cast(Of Object)().ToList()
                 If _cancelRequested Then Exit For
-                Await ScoreOneAsync(item, reference, modelPath, scorer, zeroCopy, startText, durationText)
+                Await ScoreOneAsync(item, reference, modelPath, scorer, backend, zeroCopy, startText, durationText)
             Next
         Finally
             _running = False
@@ -290,8 +293,7 @@ Public Class NativeQualityRunner
             ElseIf Not String.IsNullOrWhiteSpace(_lastError) Then
                 _hint("VMAFx 评测失败：" & _lastError, Color.IndianRed)
             Else
-                _hint("VMAFx " & If(backend = ScorerRun.BackendCuda,
-                                   If(zeroCopy, "零拷贝 CUDA", "CUDA"), "CPU") & " 评测完成。", Color.YellowGreen)
+                _hint("VMAFx " & BackendModeLabel(backend, zeroCopy) & " 评测完成。", Color.YellowGreen)
             End If
         End Try
     End Sub
@@ -300,6 +302,7 @@ Public Class NativeQualityRunner
                                          reference As String,
                                          modelPath As String,
                                          scorer As String,
+                                         backend As String,
                                          zeroCopy As Boolean,
                                          startText As String,
                                          durationText As String) As Task
@@ -328,6 +331,9 @@ Public Class NativeQualityRunner
         If zeroCopy Then
             args.Add("--decode")
             args.Add("cuda")
+        ElseIf backend = ScorerRun.BackendSycl OrElse backend = ScorerRun.BackendHip Then
+            args.Add("--backend")
+            args.Add(backend)
         End If
         If Not String.IsNullOrWhiteSpace(startText) AndAlso startText <> "0" Then
             args.Add("--trim-start")
@@ -396,16 +402,43 @@ Public Class NativeQualityRunner
 
     Private Function ResolveBackend(info As ModelInfo) As String
         ' HDR-VMAF's conversion_target is host-only; its CPU fallback is the
-        ' correct path even when a CUDA scorer is installed.
+        ' correct path even when a GPU scorer is installed.
         If info IsNot Nothing AndAlso info.Hdr Then Return ScorerRun.BackendCpu
         Select Case _backendIndex()
             Case 1
                 Return ScorerRun.BackendCpu
             Case 2
-                Return If(CudaUsable(), ScorerRun.BackendCuda, ScorerRun.BackendCpu)
+                Return If(GpuUsable(ScorerRun.BackendCuda), ScorerRun.BackendCuda, ScorerRun.BackendCpu)
+            Case 3
+                Return If(GpuUsable(ScorerRun.BackendSycl), ScorerRun.BackendSycl, ScorerRun.BackendCpu)
+            Case 4
+                Return If(GpuUsable(ScorerRun.BackendHip), ScorerRun.BackendHip, ScorerRun.BackendCpu)
             Case Else
-                Return If(CudaUsable(), ScorerRun.BackendCuda, ScorerRun.BackendCpu)
+                For Each backend In {ScorerRun.BackendCuda, ScorerRun.BackendSycl, ScorerRun.BackendHip}
+                    If GpuUsable(backend) Then Return backend
+                Next
+                Return ScorerRun.BackendCpu
         End Select
+    End Function
+
+    Private Shared Function BackendLabel(backend As String) As String
+        Select Case If(backend, "").Trim().ToLowerInvariant()
+            Case ScorerRun.BackendCuda
+                Return "NVIDIA CUDA"
+            Case ScorerRun.BackendSycl
+                Return "Intel SYCL"
+            Case ScorerRun.BackendHip
+                Return "AMD HIP"
+            Case ScorerRun.BackendCpu
+                Return "CPU"
+            Case Else
+                Return "自动"
+        End Select
+    End Function
+
+    Private Shared Function BackendModeLabel(backend As String, zeroCopy As Boolean) As String
+        If backend = ScorerRun.BackendCuda Then Return If(zeroCopy, "零拷贝 CUDA", "CUDA")
+        Return BackendLabel(backend)
     End Function
 
     Private Function SelectedModelPath() As String
@@ -440,8 +473,9 @@ Public Class NativeQualityRunner
         Return _models.FirstOrDefault(Function(m) String.Equals(m.Path, path, StringComparison.OrdinalIgnoreCase))
     End Function
 
-    Private Function CudaUsable() As Boolean
-        Return ScorerRun.CudaScorerAvailable AndAlso (_cudaReady Is Nothing OrElse _cudaReady())
+    Private Function GpuUsable(backend As String) As Boolean
+        Return ScorerRun.BackendScorerAvailable(backend) AndAlso
+               (_gpuReady Is Nothing OrElse _gpuReady(backend))
     End Function
 
     Private Function ListItems() As IList

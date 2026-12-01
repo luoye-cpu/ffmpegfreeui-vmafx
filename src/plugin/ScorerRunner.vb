@@ -213,6 +213,8 @@ Public Class ScorerRun
     Public Const BackendAuto As String = "auto"
     Public Const BackendCpu As String = "cpu"
     Public Const BackendCuda As String = "cuda"
+    Public Const BackendSycl As String = "sycl"
+    Public Const BackendHip As String = "hip"
 
     Public Shared ReadOnly Property ZeroCopyScorerPath As String
         Get
@@ -223,6 +225,18 @@ Public Class ScorerRun
     Public Shared ReadOnly Property LegacyCudaScorerPath As String
         Get
             Return Path.Combine(AssetRoot, "cuda", "vmafx-score-cuda.exe")
+        End Get
+    End Property
+
+    Public Shared ReadOnly Property SyclScorerPath As String
+        Get
+            Return Path.Combine(AssetRoot, "sycl", "vmafx-score-sycl.exe")
+        End Get
+    End Property
+
+    Public Shared ReadOnly Property HipScorerPath As String
+        Get
+            Return Path.Combine(AssetRoot, "hip", "vmafx-score-hip.exe")
         End Get
     End Property
 
@@ -246,6 +260,44 @@ Public Class ScorerRun
         End Get
     End Property
 
+    Public Shared ReadOnly Property SyclScorerAvailable As Boolean
+        Get
+            Return BackendFilesAvailable(SyclScorerPath)
+        End Get
+    End Property
+
+    Public Shared ReadOnly Property HipScorerAvailable As Boolean
+        Get
+            Return BackendFilesAvailable(HipScorerPath)
+        End Get
+    End Property
+
+    Private Shared Function BackendFilesAvailable(scorerPath As String) As Boolean
+        Try
+            ' SYCL/HIP builds may be statically linked to their vendor libvmafx;
+            ' the only mandatory artifact is the scorer itself. The gpu-info
+            ' probe below is authoritative for driver/device availability.
+            Return File.Exists(scorerPath)
+        Catch
+            Return False
+        End Try
+    End Function
+
+    Public Shared Function BackendScorerAvailable(backend As String) As Boolean
+        Select Case If(backend, "").Trim().ToLowerInvariant()
+            Case BackendCuda
+                Return CudaScorerAvailable
+            Case BackendSycl
+                Return SyclScorerAvailable
+            Case BackendHip
+                Return HipScorerAvailable
+            Case BackendCpu, BackendAuto
+                Return True
+            Case Else
+                Return False
+        End Select
+    End Function
+
     Public Shared ReadOnly Property ZeroCopyScorerAvailable As Boolean
         Get
             Try
@@ -260,31 +312,30 @@ Public Class ScorerRun
     End Property
 
     Private Shared Function ZeroCopyScorerReady() As Boolean
-        If Not ZeroCopyScorerAvailable Then Return False
-        ' The zero-copy scorer links against the host's FFmpeg 8 import libraries.
-        ' Without the matching avcodec DLL it cannot even start, so keep the
-        ' legacy CUDA scorer available as a safe fallback.
-        Dim ffmpegDir = Path.GetDirectoryName(FfmpegPath)
-        If Not String.IsNullOrEmpty(ffmpegDir) AndAlso
-           File.Exists(Path.Combine(ffmpegDir, "avcodec-63.dll")) Then Return True
-        Dim pathText = Environment.GetEnvironmentVariable("PATH")
-        If Not String.IsNullOrEmpty(pathText) Then
-            For Each folder In pathText.Split(Path.PathSeparator)
-                Try
-                    If File.Exists(Path.Combine(folder.Trim(), "avcodec-63.dll")) Then Return True
-                Catch
-                End Try
-            Next
-        End If
-        Return False
+        ' The scorer itself is the only reliable gate here.  The FFmpeg DLL
+        ' folder may be resolved through the host, a PATH entry, or a custom
+        ' VMAFX_FFMPEG path, so checking avcodec-63.dll here used to disable
+        ' zero-copy even when the runtime could load it.  The cuda-info probe
+        ' in CheckBackend() is authoritative: if the DLLs are missing the
+        ' probe fails and the normal CUDA/CPU fallback takes over.
+        Return ZeroCopyScorerAvailable
     End Function
 
     Public Shared Function ScorerPathFor(backend As String) As String
         Select Case If(backend, "").Trim().ToLowerInvariant()
             Case BackendCuda
                 Return CudaScorerPath
+            Case BackendSycl
+                Return SyclScorerPath
+            Case BackendHip
+                Return HipScorerPath
+            Case BackendCpu
+                Return ScorerPath
             Case BackendAuto
-                Return If(CudaScorerAvailable, CudaScorerPath, ScorerPath)
+                If CudaScorerAvailable Then Return CudaScorerPath
+                If SyclScorerAvailable Then Return SyclScorerPath
+                If HipScorerAvailable Then Return HipScorerPath
+                Return ScorerPath
             Case Else
                 Return ScorerPath
         End Select
@@ -362,8 +413,19 @@ Public Class ScorerRun
     End Function
 
     Private Shared Function ExtractEmbeddedRuntime() As String
-        Const resourceName As String = "VmafxBridge.Runtime.zip"
         Dim asm = GetType(ScorerRun).Assembly
+
+        ' 7z 极限压缩运行时：优先走 7zr，体积比 deflate 小一半以上。
+        Using archiveStream = asm.GetManifestResourceStream("VmafxBridge.Runtime.7z")
+            If archiveStream IsNot Nothing Then
+                Using archiveMemory As New MemoryStream()
+                    archiveStream.CopyTo(archiveMemory)
+                    Return ExtractEmbeddedRuntime7z(asm, archiveMemory.ToArray())
+                End Using
+            End If
+        End Using
+
+        Const resourceName As String = "VmafxBridge.Runtime.zip"
         Using stream = asm.GetManifestResourceStream(resourceName)
             If stream Is Nothing Then Return ""
 
@@ -393,6 +455,118 @@ Public Class ScorerRun
             End Using
         End Using
         Return ""
+    End Function
+
+    Private Shared Function ExtractEmbeddedRuntime7z(asm As Reflection.Assembly, archiveBytes As Byte()) As String
+        Dim toolBytes As Byte()
+        Using toolStream = asm.GetManifestResourceStream("VmafxBridge.7zr.exe")
+            If toolStream Is Nothing Then Return ""
+            Using toolMemory As New MemoryStream()
+                toolStream.CopyTo(toolMemory)
+                toolBytes = toolMemory.ToArray()
+            End Using
+        End Using
+
+        Dim buildId = asm.ManifestModule.ModuleVersionId.ToString("N")
+        Dim bases As New List(Of String) From {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VmafxBridge"),
+            Path.Combine(Path.GetTempPath(), "VmafxBridge")
+        }
+        Try
+            bases.Add(Path.Combine(AppContext.BaseDirectory, "VmafxBridge-runtime"))
+        Catch
+        End Try
+        Try
+            Dim asmDir = Path.GetDirectoryName(asm.Location)
+            If Not String.IsNullOrEmpty(asmDir) Then
+                bases.Add(Path.Combine(asmDir, "VmafxBridge-runtime"))
+            End If
+        Catch
+        End Try
+
+        For Each baseDir In bases
+            Dim extracted = TryExtractRuntime7z(archiveBytes, toolBytes, baseDir, buildId)
+            If extracted <> "" Then Return extracted
+        Next
+        Return ""
+    End Function
+
+    Private Shared Function TryExtractRuntime7z(archiveBytes As Byte(), toolBytes As Byte(),
+                                                baseDir As String, buildId As String) As String
+        Dim root = Path.Combine(baseDir, "runtime-" & buildId)
+        Dim scorer = Path.Combine(root, "vmafx-score.exe")
+        If File.Exists(scorer) Then Return root
+
+        Dim temp = Path.Combine(baseDir, "extract-" & Guid.NewGuid().ToString("N"))
+        Dim suffix = Guid.NewGuid().ToString("N")
+        Dim toolPath = Path.Combine(baseDir, "7zr-" & suffix & ".exe")
+        Dim archivePath = Path.Combine(baseDir, "runtime-" & buildId & "-" & suffix & ".7z")
+        Try
+            Directory.CreateDirectory(baseDir)
+            Directory.CreateDirectory(temp)
+            File.WriteAllBytes(toolPath, toolBytes)
+            File.WriteAllBytes(archivePath, archiveBytes)
+
+            Dim psi As New ProcessStartInfo(toolPath)
+            psi.UseShellExecute = False
+            psi.CreateNoWindow = True
+            psi.WorkingDirectory = baseDir
+            psi.ArgumentList.Add("x")
+            psi.ArgumentList.Add(archivePath)
+            psi.ArgumentList.Add("-o" & temp)
+            psi.ArgumentList.Add("-y")
+            psi.ArgumentList.Add("-mmt=1")
+            psi.ArgumentList.Add("-bso0")
+            psi.ArgumentList.Add("-bsp0")
+
+            Dim process As Process = Process.Start(psi)
+            If process Is Nothing Then Return ""
+            Using process
+                If Not process.WaitForExit(120000) Then
+                    Try
+                        process.Kill()
+                    Catch
+                    End Try
+                    Try
+                        process.WaitForExit(5000)
+                    Catch
+                    End Try
+                    Return ""
+                End If
+                If process.ExitCode <> 0 Then Return ""
+            End Using
+
+            If Not File.Exists(Path.Combine(temp, "vmafx-score.exe")) Then Return ""
+
+            If Directory.Exists(root) Then
+                Try
+                    Directory.Delete(root, True)
+                Catch
+                End Try
+            End If
+            Try
+                Directory.Move(temp, root)
+            Catch ex As IOException
+                ' 另一个实例可能已经完成释放。
+                If Not File.Exists(scorer) Then Return ""
+            End Try
+            Return root
+        Catch
+            Return ""
+        Finally
+            Try
+                If Directory.Exists(temp) Then Directory.Delete(temp, True)
+            Catch
+            End Try
+            Try
+                If File.Exists(toolPath) Then File.Delete(toolPath)
+            Catch
+            End Try
+            Try
+                If File.Exists(archivePath) Then File.Delete(archivePath)
+            Catch
+            End Try
+        End Try
     End Function
 
     Private Shared Function TryExtractRuntime(zipData As MemoryStream, baseDir As String, buildId As String) As String
@@ -549,24 +723,50 @@ Public Class ScorerRun
     End Function
 
     Public Shared Function CheckCuda(ByRef errorText As String) As Boolean
+        Dim device As String = ""
+        Return CheckBackend(BackendCuda, device, errorText)
+    End Function
+
+    Public Shared Function CheckBackend(backend As String,
+                                        ByRef deviceText As String,
+                                        ByRef errorText As String) As Boolean
+        deviceText = ""
         errorText = ""
-        If Not CudaScorerAvailable Then
-            errorText = "未安装 CUDA 评分器"
+        Dim kind = If(backend, "").Trim().ToLowerInvariant()
+        If Not BackendScorerAvailable(kind) Then
+            errorText = "未安装 " & kind.ToUpperInvariant() & " 评分器"
             Return False
         End If
         Try
+            Dim scorer = ScorerPathFor(kind)
             Dim stderrText As String = ""
-            Dim json = RunCaptureAt(CudaScorerPath, {"cuda-info"}, stderrText)
+            Dim mode = If(kind = BackendCuda, "cuda-info", "gpu-info")
+            Dim json = RunCaptureAt(scorer, {mode}, stderrText)
             If String.IsNullOrWhiteSpace(json) Then
                 errorText = "评分器无输出；stderr=" & stderrText
                 Return False
             End If
             Using doc = JsonDocument.Parse(json.Trim())
+                Dim root = doc.RootElement
                 Dim value As JsonElement
-                If doc.RootElement.TryGetProperty("cuda", value) AndAlso value.ValueKind = JsonValueKind.True Then
+                Dim ok As Boolean
+                If root.TryGetProperty("available", value) AndAlso value.ValueKind = JsonValueKind.True Then
+                    ok = True
+                ElseIf root.TryGetProperty("cuda", value) AndAlso value.ValueKind = JsonValueKind.True Then
+                    ok = True
+                End If
+                If ok Then
+                    If root.TryGetProperty("device", value) AndAlso value.ValueKind = JsonValueKind.String Then
+                        deviceText = value.GetString()
+                    End If
                     Return True
                 End If
-                errorText = If(stderrText.Trim() <> "", stderrText.Trim(), "CUDA 初始化失败")
+                If root.TryGetProperty("error", value) AndAlso value.ValueKind = JsonValueKind.String Then
+                    errorText = value.GetString()
+                End If
+                If String.IsNullOrWhiteSpace(errorText) Then
+                    errorText = If(stderrText.Trim() <> "", stderrText.Trim(), kind & " 初始化失败")
+                End If
                 Return False
             End Using
         Catch ex As Exception

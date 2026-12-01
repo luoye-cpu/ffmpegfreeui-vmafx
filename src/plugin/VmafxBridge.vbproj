@@ -17,8 +17,14 @@
 
   <ItemGroup>
     <ProjectReference Include="$(LakeUIProject)" Condition="Exists('$(LakeUIProject)')" />
-    <EmbeddedResource Include="$(RuntimeZip)" Condition="'$(RuntimeZip)' != '' And Exists('$(RuntimeZip)')">
+    <EmbeddedResource Include="$(RuntimeZip)" Condition="'$(RuntimeZip)' != '' And '$(RuntimeArchive)' == '' And Exists('$(RuntimeZip)')">
       <LogicalName>VmafxBridge.Runtime.zip</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="$(RuntimeArchive)" Condition="'$(RuntimeArchive)' != '' And Exists('$(RuntimeArchive)')">
+      <LogicalName>VmafxBridge.Runtime.7z</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="$(SevenZiprPath)" Condition="'$(SevenZiprPath)' != '' And Exists('$(SevenZiprPath)')">
+      <LogicalName>VmafxBridge.7zr.exe</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
 </Project>

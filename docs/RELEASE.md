@@ -32,6 +32,14 @@
 
 - `artifacts/plugin/VmafxBridge.3fui.dll`
 - `artifacts/installer/VmafxBridge-Installer.exe`
-- `artifacts/VmafxBridge-runtime.zip`
+- `artifacts/VmafxBridge-runtime.7z`
 
-运行时包含 17 个模型、三套评分器、`libvmafx-1.dll`、`libvmaf-3.dll`、`libzimg-2.dll`、MinGW 运行库。
+运行时包含 17 个模型、三套评分器、`libvmafx-1.dll`、`libvmaf-3.dll`、`libzimg-2.dll`、MinGW 运行库。SYCL 运行时不再携带 `sycl-jit.dll`，Level Zero 路径由 Intel 驱动编译 SPIR-V。
+
+## 7z 单文件包
+
+- 压缩：7-Zip 26.04 `7zr.exe`，`-m0=lzma2 -mx=9 -mmt=1 -ms=on`。
+- 默认含 AMD HIP：`artifacts/VmafxBridge-runtime.7z` 42,906,680 字节；`artifacts/plugin/VmafxBridge.3fui.dll` 43,641,856 字节；`artifacts/installer/VmafxBridge-Installer.exe` 43,734,261 字节。
+- 不含 AMD HIP 的版本：安装器 10,892,021 字节。
+- HIP 组件原始 142,372,857 字节，其中 `amd_comgr_3.dll` 占 113,899,792 字节。
+- 旧完整 zip/插件/安装器约 87 MB；含 HIP 的 7z 安装器约为旧版的 50.1%。

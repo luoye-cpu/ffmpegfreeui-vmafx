@@ -18,6 +18,8 @@
 | MinGW-w64 GCC 运行库 (`libgcc_s_seh-1.dll`, `libstdc++-6.dll`) | 评分器运行库 | GPL-3.0 + GCC Runtime Library Exception 3.1 | 可能随运行时包分发 |
 | MinGW-w64 `libwinpthread-1.dll` | 线程运行库 | MinGW-w64 许可证（以随附文本为准） | 可能随运行时包分发 |
 | FFmpeg | 解码/探测 | 用户提供的构建决定（可能是 LGPL/GPL） | 否；不随仓库分发 |
+| 7-Zip `7zr.exe` 26.04 | 解压内嵌运行时 | LGPL-2.1-or-later（7-Zip） | 是；随插件嵌入 |
+| AMD HIP SDK runtime (`amdhip64_7.dll`, `amd_comgr_3.dll`) | AMD HIP 评分器运行库 | AMD HIP SDK License | 是；随可选 HIP 后端分发 |
 
 ## VMAFx / EUPL 说明
 
