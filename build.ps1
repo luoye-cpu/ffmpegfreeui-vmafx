@@ -26,6 +26,14 @@ if (-not (Test-Path -LiteralPath $LakeUIProject)) {
 
 New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
 
+if ([string]::IsNullOrWhiteSpace($SevenZiprPath)) {
+    $candidates = @(
+        (Join-Path $root 'tools\7zr.exe'),
+        'C:\Program Files\7-Zip\7zr.exe'
+    )
+    $SevenZiprPath = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+}
+
 # 可选：把评分器目录和模型装配成插件内嵌的 7z（极限压缩、单线程）或 zip。
 if (-not [string]::IsNullOrWhiteSpace($ScorerDir)) {
     if (-not (Test-Path -LiteralPath (Join-Path $ScorerDir 'vmafx-score.exe'))) {

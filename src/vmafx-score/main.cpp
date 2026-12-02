@@ -27,9 +27,9 @@
 #ifdef VMAFX_ENABLE_HIP
 #include <libvmaf/libvmaf_hip.h>
 #endif
-#if defined(VMAFX_ZEROCOPY_CUDA)
 #include <vmafx/vmafx.h>
 #include <vmafx/device.h>
+#if defined(VMAFX_ZEROCOPY_CUDA)
 #include <vmafx/frame.h>
 #include <vmafx/context.h>
 #include <vmafx/model.h>
@@ -75,6 +75,19 @@ static const char *kGpuBackend = "cuda";
 #else
 static const char *kGpuBackend = "cpu";
 #endif
+
+static uint32_t kBackendId()
+{
+#if defined(VMAFX_ENABLE_SYCL)
+    return VMAFX_BACKEND_SYCL;
+#elif defined(VMAFX_ENABLE_HIP)
+    return VMAFX_BACKEND_HIP;
+#elif defined(VMAFX_ENABLE_CUDA)
+    return VMAFX_BACKEND_CUDA;
+#else
+    return VMAFX_BACKEND_CPU;
+#endif
+}
 
 // ---------------------------------------------------------------------------
 // UTF-8 / wide helpers
@@ -403,6 +416,79 @@ static bool model_is_hdr(const std::string &json)
     return json.find("\"conversion_target\"") != std::string::npos;
 }
 
+// `resolution.display` of the model's conversion_target, or 0 when the model
+// has no display target. HDR-VMAF v1.1.8 pins 1080 or 2160; the conversion
+// policy scales the input to that short side before feature extraction.
+static int model_display_resolution(const std::string &json)
+{
+    const size_t target = json.find("\"conversion_target\"");
+    if (target == std::string::npos) return 0;
+    const size_t resolution = json.find("\"resolution\"", target);
+    if (resolution == std::string::npos) return 0;
+    const size_t display = json.find("\"display\"", resolution);
+    if (display == std::string::npos) return 0;
+    const size_t colon = json.find(':', display);
+    if (colon == std::string::npos) return 0;
+    size_t p = colon + 1;
+    while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' || json[p] == '\n'))
+        ++p;
+    int value = 0;
+    while (p < json.size() && json[p] >= '0' && json[p] <= '9') {
+        value = value * 10 + (json[p] - '0');
+        ++p;
+    }
+    return value;
+}
+
+// `bit_depth` of the model's conversion_target, or 0 when it does not pin one.
+// This is the depth of the pictures the model's features read, not the depth of
+// the caller's input; HDR-VMAF v1.1.8 pins 16.
+static int model_target_bit_depth(const std::string &json)
+{
+    const size_t target = json.find("\"conversion_target\"");
+    if (target == std::string::npos) return 0;
+    const size_t depth = json.find("\"bit_depth\"", target);
+    if (depth == std::string::npos) return 0;
+    const size_t colon = json.find(':', depth);
+    if (colon == std::string::npos) return 0;
+    size_t p = colon + 1;
+    while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' || json[p] == '\n'))
+        ++p;
+    int value = 0;
+    while (p < json.size() && json[p] >= '0' && json[p] <= '9') {
+        value = value * 10 + (json[p] - '0');
+        ++p;
+    }
+    return value;
+}
+
+// The size vmaf_conversion_policy_scale() scales `w`x`h` to for
+// `display_resolution`: the short side becomes the display resolution, the long
+// side keeps the aspect ratio rounded to the nearest even pixel. A source
+// already at the display size is kept exactly, including its odd dimensions.
+static void hdr_target_size(int w, int h, int display_resolution, int &tw, int &th)
+{
+    tw = w;
+    th = h;
+    if (display_resolution <= 0 || w <= 0 || h <= 0)
+        return;
+
+    const bool portrait = h > w;
+    const int short_side = portrait ? w : h;
+    const int long_side = portrait ? h : w;
+    if (short_side == display_resolution)
+        return;
+
+    const uint64_t scaled = ((uint64_t)long_side * (unsigned)display_resolution + (unsigned)short_side) /
+                            (2ULL * (unsigned)short_side) * 2ULL;
+    if (scaled > 4ULL * (unsigned)display_resolution)
+        throw std::runtime_error("scaling " + std::to_string(w) + "x" + std::to_string(h) +
+                                 " to a display resolution of " + std::to_string(display_resolution) +
+                                 " would exceed the 4:1 aspect limit");
+    tw = portrait ? display_resolution : (int)scaled;
+    th = portrait ? (int)scaled : display_resolution;
+}
+
 static std::string json_escape(const std::string &s)
 {
     std::string o;
@@ -483,6 +569,7 @@ struct ScoreOptions {
     bool gpu_off = false;
     bool decode_cuda = false;
     std::string backend;
+    int device = -1;
     std::wstring cuda_device = L"0";
     int scale_w = 0, scale_h = 0;
     std::wstring trim_start, trim_dur;
@@ -1179,10 +1266,21 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
 
     const std::string model_json = read_text_file(opt.model);
     const bool hdr_model = model_is_hdr(model_json);
+    const int hdr_display = hdr_model ? model_display_resolution(model_json) : 0;
+    const int hdr_target_bpc =
+        hdr_model && model_target_bit_depth(model_json) > 0 ? model_target_bit_depth(model_json) : 16;
 
     const int out_w = opt.scale_w > 0 ? opt.scale_w : (opt.width > 0 ? opt.width : ref_info.width);
     const int out_h = opt.scale_h > 0 ? opt.scale_h : (opt.height > 0 ? opt.height : ref_info.height);
     if (out_w <= 0 || out_h <= 0) throw std::runtime_error("invalid output dimensions");
+
+    // The pipe hands VMAFx `out_w`x`out_h` pictures; a conversion_target model
+    // then scales them to its display resolution. The CUDA device pool must be
+    // allocated at that *final* size and at the target bit depth, not at the
+    // input format, or the upload after the host conversion cannot fit.
+    int model_w = out_w;
+    int model_h = out_h;
+    if (hdr_model) hdr_target_size(out_w, out_h, hdr_display, model_w, model_h);
 
     std::string pix_fmt = opt.pix_fmt;
     if (pix_fmt.empty()) pix_fmt = (hdr_model || ref_info.bitdepth > 8) ? "yuv420p10le" : "yuv420p";
@@ -1209,6 +1307,10 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
         if (ref_color.trc == VMAF_COLOR_TRC_HLG || dist_color.trc == VMAF_COLOR_TRC_HLG)
             throw std::runtime_error(
                 "HLG is not supported by HDR-VMAF v1.1.8; use an SDR model and treat the score as a lower bound");
+        if (ref_color.trc != dist_color.trc)
+            throw std::runtime_error(
+                "HDR model cannot compare different transfer characteristics "
+                "(reference and distorted must both be PQ); tone mapping is not implemented");
     } else if (ref_color.trc == VMAF_COLOR_TRC_SMPTE2084 || ref_color.trc == VMAF_COLOR_TRC_HLG) {
         std::cerr << "warning: SDR model selected for HDR input; score is not meaningful\n";
     }
@@ -1221,28 +1323,34 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
     cfg.cpumask = 0;
 
 #if defined(VMAFX_ENABLE_CUDA) || defined(VMAFX_ENABLE_SYCL) || defined(VMAFX_ENABLE_HIP)
-    // HDR-VMAF's host-side conversion_target cannot consume preallocated
-    // device pictures. Keep HDR scoring on host pictures; the model itself
-    // still runs through VMAFx.
+    // CUDA can run a conversion_target model on the GPU: the input stays a
+    // 10-bit host picture, VMAFx converts it to the model target (16-bit
+    // ICtCp), and the CUDA upload path copies that converted picture into a
+    // 16-bit device pool. SYCL/HIP do not have the equivalent pool-format
+    // separation yet, so HDR stays on the host there.
 #if defined(VMAFX_ENABLE_CUDA)
     VmafCudaState *gpu_state = nullptr;
+    const bool use_gpu = !opt.gpu_off;
 #elif defined(VMAFX_ENABLE_SYCL)
     VmafSyclState *gpu_state = nullptr;
-#else
-    VmafHipState *gpu_state = nullptr;
-#endif
     const bool use_gpu = !opt.gpu_off && !hdr_model;
     if (hdr_model && !opt.gpu_off)
-        std::cerr << "warning: HDR model requires host pictures; GPU picture preallocation disabled\n";
+        std::cerr << "warning: HDR model on SYCL uses host scoring; GPU picture pool is not enabled\n";
+#else
+    VmafHipState *gpu_state = nullptr;
+    const bool use_gpu = !opt.gpu_off && !hdr_model;
+    if (hdr_model && !opt.gpu_off)
+        std::cerr << "warning: HDR model on HIP uses host scoring; GPU picture pool is not enabled\n";
+#endif
     if (use_gpu) {
 #if defined(VMAFX_ENABLE_CUDA)
         VmafCudaConfiguration gpu_cfg{};
         int gpu_ret = vmaf_cuda_state_init(&gpu_state, gpu_cfg);
 #elif defined(VMAFX_ENABLE_SYCL)
-        VmafSyclConfiguration gpu_cfg{-1, 0};
+        VmafSyclConfiguration gpu_cfg{opt.device >= 0 ? opt.device : -1, 0};
         int gpu_ret = vmaf_sycl_state_init(&gpu_state, gpu_cfg);
 #else
-        VmafHipConfiguration gpu_cfg{-1, 0};
+        VmafHipConfiguration gpu_cfg{opt.device >= 0 ? opt.device : -1, 0};
         int gpu_ret = vmaf_hip_state_init(&gpu_state, gpu_cfg);
 #endif
         if (gpu_ret != 0) {
@@ -1284,9 +1392,9 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
 
 #if defined(VMAFX_ENABLE_CUDA)
         VmafCudaPictureConfiguration pic_cfg{};
-        pic_cfg.pic_params.w = (unsigned)out_w;
-        pic_cfg.pic_params.h = (unsigned)out_h;
-        pic_cfg.pic_params.bpc = (unsigned)bitdepth;
+        pic_cfg.pic_params.w = (unsigned)(hdr_model ? model_w : out_w);
+        pic_cfg.pic_params.h = (unsigned)(hdr_model ? model_h : out_h);
+        pic_cfg.pic_params.bpc = (unsigned)(hdr_model ? hdr_target_bpc : bitdepth);
         pic_cfg.pic_params.pix_fmt = VMAF_PIX_FMT_YUV420P;
         pic_cfg.pic_prealloc_method = VMAF_CUDA_PICTURE_PREALLOCATION_METHOD_HOST;
         ret = vmaf_cuda_preallocate_pictures(ctx, pic_cfg);
@@ -1358,7 +1466,7 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
 
             VmafPicture ref_pic{}, dist_pic{};
 #if defined(VMAFX_ENABLE_CUDA)
-            if (use_gpu) {
+            if (use_gpu && !hdr_model) {
                 ret = vmaf_cuda_fetch_preallocated_picture(ctx, &ref_pic);
                 if (ret != 0) throw std::runtime_error("gpu fetch ref failed: " + std::to_string(ret));
                 ret = vmaf_cuda_fetch_preallocated_picture(ctx, &dist_pic);
@@ -1615,6 +1723,41 @@ static int wmain_impl(int argc, wchar_t **argv)
         list_models(dir);
         return 0;
     }
+    if (mode == L"--list-devices") {
+        const uint32_t backend = kBackendId();
+        uint32_t count = 0;
+        VmafxError *err = nullptr;
+        VmafxStatus st = vmafx_device_count(backend, &count, &err);
+        if (st != VMAFX_OK) {
+            std::string message = "device_count failed";
+            if (err) {
+                if (vmafx_error_message(err)) message = vmafx_error_message(err);
+                vmafx_error_free(err);
+            }
+            std::cout << "{\"backend\":\"" << kGpuBackend << "\",\"devices\":[],\"error\":\""
+                      << json_escape(message) << "\"}" << std::endl;
+            return 2;
+        }
+        std::cout << "{\"backend\":\"" << kGpuBackend << "\",\"devices\":[";
+        bool first = true;
+        for (uint32_t i = 0; i < count; ++i) {
+            VmafxDeviceInfo info = VMAFX_DEVICE_INFO_INIT;
+            err = nullptr;
+            st = vmafx_device_info(backend, (int32_t)i, &info, &err);
+            if (st != VMAFX_OK) {
+                if (err) vmafx_error_free(err);
+                continue;
+            }
+            if (!first) std::cout << ",";
+            first = false;
+            std::cout << "{\"index\":" << i
+                      << ",\"name\":\"" << json_escape(info.name ? info.name : "")
+                      << "\",\"memory\":" << info.total_memory
+                      << ",\"runtime\":\"" << json_escape(info.runtime ? info.runtime : "") << "\"}";
+        }
+        std::cout << "]}" << std::endl;
+        return 0;
+    }
     if (mode == L"probe") {
         std::wstring input, ffprobe = L"ffprobe.exe";
         for (int i = 2; i < argc; ++i) {
@@ -1741,6 +1884,7 @@ static int wmain_impl(int argc, wchar_t **argv)
             else throw std::runtime_error("--decode must be cuda or pipe");
         }
         else if (a == L"--cuda-device") opt.cuda_device = need_value(i, argc, argv);
+        else if (a == L"--device") opt.device = std::stoi(need_value(i, argc, argv));
         else if (a == L"--scale") {
             std::wstring v = need_value(i, argc, argv);
             auto x = v.find(L'x');

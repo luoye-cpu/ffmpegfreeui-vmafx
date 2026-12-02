@@ -175,6 +175,32 @@ Public Class ScoreCompletedEventArgs
     Public Property Cancelled As Boolean
 End Class
 
+Public Class GpuDeviceInfo
+    Public Property Index As Integer
+    Public Property Name As String
+    Public Property MemoryBytes As Long
+    Public Property Runtime As String
+
+    Public ReadOnly Property DisplayText As String
+        Get
+            Dim memoryText = ""
+            If MemoryBytes > 0 Then
+                memoryText = " · " & Math.Round(MemoryBytes / 1024.0 / 1024.0 / 1024.0, 1).ToString("0.0", CultureInfo.InvariantCulture) & " GB"
+            End If
+            Return $"显卡 {Index} · {Name}{memoryText}"
+        End Get
+    End Property
+End Class
+
+Public Class ScorerModelInfo
+    Public Property Name As String
+    Public Property Family As String
+    Public Property Path As String
+    Public Property Hdr As Boolean
+    Public Property ScoreMin As Double
+    Public Property ScoreMax As Double
+End Class
+
 ''' <summary>
 ''' 封装 vmafx-score.exe 的进程生命周期、JSONL 进度与结果解析。
 ''' </summary>
@@ -231,6 +257,12 @@ Public Class ScorerRun
     Public Shared ReadOnly Property SyclScorerPath As String
         Get
             Return Path.Combine(AssetRoot, "sycl", "vmafx-score-sycl.exe")
+        End Get
+    End Property
+
+    Public Shared ReadOnly Property SyclLsPath As String
+        Get
+            Return Path.Combine(AssetRoot, "sycl", "sycl-ls.exe")
         End Get
     End Property
 
@@ -339,6 +371,213 @@ Public Class ScorerRun
             Case Else
                 Return ScorerPath
         End Select
+    End Function
+
+    ''' <summary>
+    ''' 实际执行 VMAF 评分时优先使用传统 CUDA 评分器；零拷贝评分器只在没有传统构建时兜底。
+    ''' 传统构建对模型覆盖更完整，零拷贝仍保留给显式需要 GPU 解码的运行时。
+    ''' </summary>
+    Public Shared Function ScoringScorerPathFor(backend As String) As String
+        If String.Equals(If(backend, "").Trim(), BackendCuda, StringComparison.OrdinalIgnoreCase) Then
+            If File.Exists(LegacyCudaScorerPath) Then Return LegacyCudaScorerPath
+            If File.Exists(ZeroCopyScorerPath) Then Return ZeroCopyScorerPath
+        End If
+        Return ScorerPathFor(backend)
+    End Function
+
+    Public Shared Function DeviceProbeScorerPath(backend As String) As String
+        If String.Equals(If(backend, "").Trim(), BackendCuda, StringComparison.OrdinalIgnoreCase) AndAlso
+           File.Exists(LegacyCudaScorerPath) Then
+            Return LegacyCudaScorerPath
+        End If
+        Return ScorerPathFor(backend)
+    End Function
+
+    Public Shared Function BackendDisplayName(backend As String) As String
+        Select Case If(backend, "").Trim().ToLowerInvariant()
+            Case BackendCuda
+                Return "N卡（NVIDIA CUDA）"
+            Case BackendHip
+                Return "A卡（AMD HIP）"
+            Case BackendSycl
+                Return "I卡（Intel SYCL）"
+            Case BackendCpu, BackendAuto, ""
+                Return "无（CPU）"
+            Case Else
+                Return backend
+        End Select
+    End Function
+
+    Public Shared Function ListDevices(backend As String, ByRef errorText As String) As List(Of GpuDeviceInfo)
+        errorText = ""
+        Dim kind = If(backend, "").Trim().ToLowerInvariant()
+        Dim result As New List(Of GpuDeviceInfo)()
+        If kind = BackendCpu OrElse kind = BackendAuto OrElse kind = "" Then
+            result.Add(New GpuDeviceInfo With {.Index = 0, .Name = "CPU"})
+            Return result
+        End If
+        If Not BackendScorerAvailable(kind) Then
+            errorText = "未安装 " & BackendDisplayName(kind) & " 评分器"
+            Return result
+        End If
+        Try
+            Dim scorer = DeviceProbeScorerPath(kind)
+            Dim stderrText As String = ""
+            Dim json = RunCaptureAt(scorer, {"--list-devices"}, stderrText)
+            If String.IsNullOrWhiteSpace(json) Then
+                errorText = "评分器未返回设备列表；stderr=" & stderrText
+                Return result
+            End If
+            Using doc = JsonDocument.Parse(json.Trim())
+                Dim root = doc.RootElement
+                Dim devices As JsonElement
+                If root.TryGetProperty("devices", devices) AndAlso devices.ValueKind = JsonValueKind.Array Then
+                    For Each item In devices.EnumerateArray()
+                        Dim info As New GpuDeviceInfo()
+                        Dim value As JsonElement
+                        If item.TryGetProperty("index", value) AndAlso value.ValueKind = JsonValueKind.Number Then
+                            info.Index = value.GetInt32()
+                        End If
+                        info.Name = GetString(item, "name")
+                        info.Runtime = GetString(item, "runtime")
+                        If item.TryGetProperty("memory", value) AndAlso value.ValueKind = JsonValueKind.Number Then
+                            info.MemoryBytes = value.GetInt64()
+                        End If
+                        If String.IsNullOrWhiteSpace(info.Name) Then info.Name = "设备 " & info.Index.ToString(CultureInfo.InvariantCulture)
+                        result.Add(info)
+                    Next
+                End If
+                Dim err As JsonElement
+                If root.TryGetProperty("error", err) AndAlso err.ValueKind = JsonValueKind.String Then
+                    errorText = err.GetString()
+                End If
+            End Using
+            result.Sort(Function(a, b) a.Index.CompareTo(b.Index))
+            If result.Count = 0 AndAlso kind = BackendSycl AndAlso File.Exists(SyclLsPath) Then
+                Dim fallback = ListSyclDevicesViaTool()
+                If fallback.Count > 0 Then
+                    result = fallback
+                    errorText = ""
+                End If
+            End If
+            If result.Count = 0 AndAlso String.IsNullOrWhiteSpace(errorText) Then
+                errorText = BackendDisplayName(kind) & " 未检测到可用设备"
+            End If
+        Catch ex As Exception
+            errorText = ex.Message
+        End Try
+        Return result
+    End Function
+
+    ''' <summary>
+    ''' SYCL 评分器没有内置设备枚举时，用同目录的 sycl-ls 读取 Level Zero 设备。
+    ''' </summary>
+    Private Shared Function ListSyclDevicesViaTool() As List(Of GpuDeviceInfo)
+        Dim result As New List(Of GpuDeviceInfo)()
+        Try
+            Dim psi As New ProcessStartInfo(SyclLsPath) With {
+                .UseShellExecute = False,
+                .RedirectStandardOutput = True,
+                .RedirectStandardError = True,
+                .CreateNoWindow = True,
+                .StandardOutputEncoding = Text.Encoding.UTF8,
+                .StandardErrorEncoding = Text.Encoding.UTF8
+            }
+            psi.ArgumentList.Add("--verbose")
+            ConfigureScorerEnvironment(psi, SyclScorerPath)
+            Using process As Process = Process.Start(psi)
+                Dim stdout = process.StandardOutput.ReadToEnd()
+                process.WaitForExit(15000)
+                For Each line In stdout.Split({vbCrLf, vbLf}, StringSplitOptions.RemoveEmptyEntries)
+                    Dim match = Regex.Match(line, "^\[level_zero:gpu\]\[level_zero:(?<index>\d+)\]\s*(?<name>.+)$")
+                    If Not match.Success Then Continue For
+                    Dim index As Integer
+                    If Not Integer.TryParse(match.Groups("index").Value, index) Then Continue For
+                    If result.Any(Function(d) d.Index = index) Then Continue For
+                    result.Add(New GpuDeviceInfo With {
+                        .Index = index,
+                        .Name = match.Groups("name").Value.Trim(),
+                        .Runtime = "level_zero"
+                    })
+                Next
+            End Using
+        Catch
+        End Try
+        result.Sort(Function(a, b) a.Index.CompareTo(b.Index))
+        Return result
+    End Function
+
+    Public Shared Function ListModels(ByRef errorText As String) As List(Of ScorerModelInfo)
+        errorText = ""
+        Dim result As New List(Of ScorerModelInfo)()
+        Try
+            If Not Directory.Exists(ModelsDir) Then
+                errorText = "VMAFx 运行时缺少 models 目录：" & ModelsDir
+                Return result
+            End If
+            Dim stderrText As String = ""
+            Dim json = RunCaptureAt(ScorerPath, {"--list-models", "--model-dir", ModelsDir}, stderrText)
+            If String.IsNullOrWhiteSpace(json) Then
+                errorText = "评分器未返回模型列表；stderr=" & stderrText
+                Return result
+            End If
+            Using doc = JsonDocument.Parse(json.Trim())
+                If doc.RootElement.ValueKind <> JsonValueKind.Array Then
+                    errorText = "模型列表格式无效"
+                    Return result
+                End If
+                For Each item In doc.RootElement.EnumerateArray()
+                    Dim model As New ScorerModelInfo()
+                    model.Name = GetString(item, "name")
+                    model.Family = GetString(item, "family")
+                    model.Path = GetString(item, "path")
+                    Dim value As JsonElement
+                    If item.TryGetProperty("hdr", value) AndAlso (value.ValueKind = JsonValueKind.True OrElse value.ValueKind = JsonValueKind.False) Then
+                        model.Hdr = value.GetBoolean()
+                    End If
+                    If item.TryGetProperty("scoreMin", value) AndAlso value.ValueKind = JsonValueKind.Number Then
+                        model.ScoreMin = value.GetDouble()
+                    End If
+                    If item.TryGetProperty("scoreMax", value) AndAlso value.ValueKind = JsonValueKind.Number Then
+                        model.ScoreMax = value.GetDouble()
+                    End If
+                    If Not String.IsNullOrWhiteSpace(model.Name) AndAlso Not String.IsNullOrWhiteSpace(model.Path) Then
+                        result.Add(model)
+                    End If
+                Next
+            End Using
+            result.Sort(Function(a, b) StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name))
+        Catch ex As Exception
+            errorText = ex.Message
+        End Try
+        Return result
+    End Function
+
+    ''' <summary>
+    ''' 把 3FUI 模型下拉框中的模型名解析为 VMAFx 运行时中的 JSON 文件。
+    ''' 本地模型直接使用原路径；内置模型按文件名在 models 目录中逐项匹配。
+    ''' </summary>
+    Public Shared Function ResolveModelPath(modelValue As String) As String
+        Dim value = If(modelValue, "").Trim()
+        If value = "" Then Throw New InvalidOperationException("未选择 VMAF 模型")
+        If value.EndsWith(".json", StringComparison.OrdinalIgnoreCase) AndAlso File.Exists(value) Then
+            Return Path.GetFullPath(value)
+        End If
+        If File.Exists(value) Then Return Path.GetFullPath(value)
+
+        Dim err As String = ""
+        Dim models = ListModels(err)
+        Dim match = models.FirstOrDefault(Function(m) String.Equals(m.Name, value, StringComparison.OrdinalIgnoreCase))
+        If match IsNot Nothing AndAlso File.Exists(match.Path) Then Return match.Path
+
+        ' 兼容带 hdr_ 前缀的目录名差异。
+        Dim shortName = If(value.StartsWith("hdr_", StringComparison.OrdinalIgnoreCase), value.Substring(4), value)
+        match = models.FirstOrDefault(Function(m) String.Equals(m.Name, shortName, StringComparison.OrdinalIgnoreCase))
+        If match IsNot Nothing AndAlso File.Exists(match.Path) Then Return match.Path
+
+        Dim direct = Path.Combine(ModelsDir, value & ".json")
+        If File.Exists(direct) Then Return direct
+        Throw New InvalidOperationException($"VMAFx 运行时缺少模型 {value}；请刷新模型列表或浏览本地 JSON 模型。{If(err = "", "", " (" & err & ")")}")
     End Function
 
     Public Shared ReadOnly Property ModelsDir As String
@@ -623,6 +862,7 @@ Public Class ScorerRun
         Return "ffmpeg.exe"
     End Function
 
+
     Private Shared Function FindHostFfmpeg() As String
         Try
             Dim hostType As Type = Nothing
@@ -675,7 +915,7 @@ Public Class ScorerRun
         End Try
     End Sub
 
-    Private Shared Sub ConfigureScorerEnvironment(psi As ProcessStartInfo, scorerPath As String)
+    Public Shared Sub ConfigureScorerEnvironment(psi As ProcessStartInfo, scorerPath As String)
         Dim parts As New List(Of String)
         AddPathFolder(parts, Path.GetDirectoryName(scorerPath))
         AddPathFolder(parts, AssetRoot)
@@ -773,26 +1013,6 @@ Public Class ScorerRun
             errorText = ex.Message
             Return False
         End Try
-    End Function
-
-    Public Shared Function ListModels() As List(Of ModelInfo)
-        Dim err As String = ""
-        Dim json = RunCapture({"--list-models", "--model-dir", ModelsDir}, err)
-        Dim list As New List(Of ModelInfo)
-        Using doc = JsonDocument.Parse(json)
-            For Each el In doc.RootElement.EnumerateArray()
-                list.Add(New ModelInfo With {
-                    .Name = GetString(el, "name"),
-                    .Family = GetString(el, "family"),
-                    .Path = GetString(el, "path"),
-                    .Hdr = GetBool(el, "hdr"),
-                    .ScoreMin = GetDouble(el, "scoreMin", 0),
-                    .ScoreMax = GetDouble(el, "scoreMax", 100)
-                })
-            Next
-        End Using
-        list.Sort(AddressOf ModelInfo.CompareForDisplay)
-        Return list
     End Function
 
     Public Shared Function Probe(inputPath As String) As ProbeInfo

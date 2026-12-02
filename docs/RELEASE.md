@@ -1,45 +1,50 @@
-# 0.2.0 — VMAFx 零拷贝 CUDA
+# 0.3.0 — 复用 3FUI 质量评测页 + 后端/显卡选择
 
-日期：2026-12-01
+日期：2026-12-02
 
-## 新增
+## 变更
 
-- `vmafx-score-cuda-zc.exe`：FFmpeg CUDA 硬解 → VMAFx 设备帧零拷贝导入，不再经 stdout 回传 CPU 帧。
-- 有界 `max_in_flight` 帧保活：显存不随片长线性增长，VMAFx 仍能在多次 submit 之间安全读取 surface。
-- 插件 `VMAFx GPU` 下拉框：自动 / CUDA / CPU；自动优先零拷贝，再回退旧 CUDA，最后 CPU。
-- `cuda-info` 改为检测 VMAFx CUDA 设备，输出 `zerocopy` 与设备名。
-- 10-bit SDR P010 零拷贝。
-- HDR-VMAF 自动主机路径：HDR 的 `conversion_target` 需要主机帧，插件明确提示并使用 zimg 主机评分，不再尝试零拷贝。
-- 运行时统一带 zimg + MinGW 运行库；HDR 8/10-bit、raw、trim、scale、尺寸不一致、奇数尺寸、位深不匹配均可回退 pipe。
-- 奇数 4:2:0 的 chroma 按 ceil 计算，修复奇数尺寸回退时的越界崩溃。
-- 一站式安装器重新构建，安装后 DLL 与 `artifacts/plugin` SHA256 一致。
-
-## 移除
-
-- 全帧 `keep_alive` 克隆。
-- `vmafx_frame_release_fence` + 每次 submit 后等待（会死锁）。
-- 插件临时诊断日志 `vmafx-entry.log` 写入；入口异常改走 `Debug.WriteLine`。
+- 弃用上一版的 `VmafxPanel` / `VmafxLakePanel` / `VmafxNativePanel`、宿主原生窗体反射嵌入和 `ffmpeg-shim` 方案；这些文件和工程已删除。
+- 直接复制 FFmpegFreeUI 6.6.5 的“简易质量评测”页面：
+  - `VmafxQualityForm.vb` / `.Designer.vb`
+  - `VmafxQualityChartForm.vb` / `.Designer.vb`
+  - `VmafModelComboBox.vb`
+- 页面顶部新增“加速后端 / 显卡 / 检测”行：
+  - 无（CPU）
+  - N卡（NVIDIA CUDA）
+  - A卡（AMD HIP）
+  - I卡（Intel SYCL）
+  - 具体显卡下拉框，显示索引、名称、显存
+- 评分链路：
+  - PSNR / SSIM / XPSNR 继续走宿主 FFmpeg。
+  - VMAF 改走 `vmafx-score`，使用原 3FUI 的 JSON 解析和逐帧数据展示。
+  - 模型列表改由 VMAFx 运行时 `models` 目录生成，不再生成 3FUI 的“· CUDA”重复项。
+  - CUDA 锁定 `CUDA_VISIBLE_DEVICES` + `--cuda-device`；HIP 传 `--device`；SYCL 使用 `ONEAPI_DEVICE_SELECTOR` + `sycl-ls`。
+- 评分器新增 `--device N` 和 `--list-devices`，设备枚举返回 JSON。
+- HDR-VMAF 在 CUDA 后端不再强制 CPU：主机 zimg 将 10-bit 输入转换为模型的 16-bit ICtCp，再上传设备；特征与 pooling 在 GPU 执行。顶部页面在评分完成后显示 scorer 返回的“实际评分”后端；SYCL/HIP 仍回退 CPU 时会明确显示。
+- 核心库新增输入格式与设备池格式分离：`pic_params` 可描述 16-bit 转换目标，同时用 `input_params` 校验 10-bit 主机输入；新增对应 CUDA 回归测试。
+- 首次打开页面时主动刷新 VMAFx 模型列表，修复 AUTO 因模型列表只有 AUTO 而报“未找到非4K档适用的 V1 或 V0 NEG 模型”。
+- 删除临时自动切页、布局日志、测试后端/测试运行等诊断代码。
 
 ## 验证
 
-- 30 帧 1080p V1 3H 零拷贝：`64.044062`，与 CPU/旧 CUDA 一致。
-- 300 帧 1080p V1 3H 零拷贝：`64.043291`，与 CPU 一致；5.69 s vs CPU 13.54 s。
-- 10-bit SDR V1 3H：零拷贝与 CPU 一致。
-- HDR-VMAF 10-bit 主机 zimg：`12.84`，与 CPU 一致。
-- 真实 FFmpegFreeUI 6.6.5 GUI：V1 3H、GPU 自动，提示“VMAFx 零拷贝 CUDA 评测完成”。
+- 15 帧 854x480 raw YUV，CPU `mean=90.932234`；CUDA `mean=90.932234`，完全一致。
+- 宿主页面 CPU：PSNR `39.059`、SSIM `0.978800`、VMAF `85.324`、XPSNR `32.649`。
+- 宿主页面 N卡 + RTX 4060：同样四项成绩；VMAFx 输出 `backend=cuda`。
+- 顶部显示 `N卡（NVIDIA CUDA）`、`显卡 0 · NVIDIA GeForce RTX 4060 Laptop GPU · 8.0 GB`，选择已持久化。
+- HDR-VMAF 3d0h + CUDA：320x180 10-bit PQ 同源 `100.000000`、模糊 `0.000000`；1920x1080 24 帧同源 `99.921276`；均返回 `backend=cuda`，GPU 利用率 39–62%。
+- HDR-VMAF 页面：显式选择 `hdr_vmaf_v1.1.8_3d0h` 后，VMAF 结果 `100.000`，日志显示“评分后端：N卡（NVIDIA CUDA）”，顶部标签变为“实际评分：N卡（NVIDIA CUDA）”。
+- AMD HIP：本机无 AMD GPU，UI 正确提示未检测到设备。
+- Intel SYCL：设备选择逻辑已接好，未在 Intel GPU 上实测。
+
+## 限制
+
+- HDR-VMAF 的 CUDA 路径仍是“主机 zimg 转换 → 设备上传”，不是零拷贝；`conversion_target` 模型仍拒绝设备帧直接转换。
+- HDR-VMAF 在 HIP/SYCL 上仍回退主机评分；不解析 Dolby Vision RPU / HDR10+ 动态元数据，HDR/SDR 混合 transfer 会被拒绝。
+- 评分器仍只接受 `yuv420p` / `yuv420p10le`；12-bit、4:2:2、4:4:4 输入会先降位/降采样。
 
 ## 产物
 
+- `src/plugin/bin/Release/net11.0-windows10.0.17763.0/VmafxBridge.dll`
 - `artifacts/plugin/VmafxBridge.3fui.dll`
-- `artifacts/installer/VmafxBridge-Installer.exe`
-- `artifacts/VmafxBridge-runtime.7z`
-
-运行时包含 17 个模型、三套评分器、`libvmafx-1.dll`、`libvmaf-3.dll`、`libzimg-2.dll`、MinGW 运行库。SYCL 运行时不再携带 `sycl-jit.dll`，Level Zero 路径由 Intel 驱动编译 SPIR-V。
-
-## 7z 单文件包
-
-- 压缩：7-Zip 26.04 `7zr.exe`，`-m0=lzma2 -mx=9 -mmt=1 -ms=on`。
-- 默认含 AMD HIP：`artifacts/VmafxBridge-runtime.7z` 42,906,680 字节；`artifacts/plugin/VmafxBridge.3fui.dll` 43,641,856 字节；`artifacts/installer/VmafxBridge-Installer.exe` 43,734,261 字节。
-- 不含 AMD HIP 的版本：安装器 10,892,021 字节。
-- HIP 组件原始 142,372,857 字节，其中 `amd_comgr_3.dll` 占 113,899,792 字节。
-- 旧完整 zip/插件/安装器约 87 MB；含 HIP 的 7z 安装器约为旧版的 50.1%。
+- `Plugin/VmafxBridge/` 外部运行时目录（当前验证方式）

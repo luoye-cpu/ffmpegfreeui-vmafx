@@ -55,7 +55,7 @@ while (pending.size() > max_in_flight) {
 | HEVC 8-bit NV12 | 是 | `hevc_cuvid` |
 | HEVC 10-bit P010 | 是 | `hevc_cuvid`，P010 设备帧 |
 | 10-bit SDR V1/V0 模型 | 是 | 已验证与 CPU 分值一致 |
-| HDR-VMAF 模型 | 否 | `conversion_target` 需要主机帧，自动回退主机 zimg 路径 |
+| HDR-VMAF 模型 | 否 | `conversion_target` 需要主机 zimg 先转 16-bit ICtCp；CUDA 走 legacy 路径（主机转换→上传），不是零拷贝 |
 | raw 输入 | 否 | 回退 pipe |
 | trim / scale / 尺寸不一致 / 奇数尺寸 | 否 | 回退 pipe |
 | 请求位深与输入位深不一致 | 否 | 回退 pipe |

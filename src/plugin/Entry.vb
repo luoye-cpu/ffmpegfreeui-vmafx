@@ -15,7 +15,7 @@ Public Class Entry
     Public Shared Sub Entry()
         Try
             If 注入面板 Is Nothing Then Return
-            注入面板("VMAFx 评测", New VmafxNativeHostPanel())
+            注入面板("VMAFx 评测", New VmafxQualityPanel())
         Catch ex As Exception
             ' 插件初始化异常不能抛回宿主加载循环，否则会弹模态框挡住启动。
             Debug.WriteLine("VmafxBridge Entry failed: " & ex.ToString())
