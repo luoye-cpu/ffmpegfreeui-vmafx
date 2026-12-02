@@ -29,7 +29,19 @@
 
 后端和显卡选择会写入 `%LOCALAPPDATA%\VmafxBridge\quality-ui.json`，下次打开页面自动恢复。
 
-页面主体完全复用 3FUI 的质量评测控件：原视频路径、添加对比视频、评测时长、起始时间、指标勾选、VMAF 模型、SubSample、Pooling、对比文件列表、开始评测、清除记录、清除全部、移除文件、移除全部、导出记录、图表窗口。
+页面主体完全复用 3FUI 的质量评测控件：原视频路径、添加对比视频、评测时长、起始时间、指标勾选、VMAF 模型、SubSample、Pooling、对比文件列表、开始评测、清除记录、清除全部、移除文件、移除全部、导出记录、图表窗口。原视频位置现在同时接受静态图片，添加对比文件也接受图片；图片只能和图片对比。
+
+## 图片评测
+
+评分器新增单帧图片模式，支持宿主 FFmpeg 能解码的 AVIF、JPEG XL、JPEG、PNG、WebP、BMP、TIFF、HEIC/HEIF、JP2 等静态图片。关键点：
+
+- RGB AVIF（`gbrp`/`gbrap`）和 YUV AVIF 分开处理，不把 RGB 平面当 YUV。
+- JPEG XL 的 XYB 是编码端内部变换，解码后按 RGB 评分；拒绝把 XYB 当传输像素格式。
+- JPEG 按 BT.601 全范围解码，再转到 limited BT.709。
+- HDR PQ 图片（AVIF/JXL）走 limited BT.2020/PQ/10-bit；HLG 仍明确拒绝。
+- 奇数尺寸先补到偶数；单帧 VMAF 不要用“自评必须 100”验收。
+
+细节和格式矩阵见 [`docs/images.md`](docs/images.md)。
 
 ## 评分流程
 
@@ -131,7 +143,8 @@ dotnet build .\src\plugin\VmafxBridge.vbproj -c Release `
 - HDR-VMAF 在 HIP/SYCL 上已启用 GPU 特征路径；10-bit 主机帧由 VMAFx 转成模型 target 后上传设备。真实 AMD/Intel 硬件尚未验收。
 - Dolby Vision RPU / HDR10+ / mastering display / MaxCLL/MaxFALL 已在 CUDA 零拷贝路径解析为独立 `metadata_score`，默认不改变 VMAF；pipe 路径没有 frame side data，返回 `metadata.available=false`。
 - HDR/SDR 混合 transfer 会被拒绝；HLG 明确拒绝（HDR-VMAF v1.1.8 不支持）。
-- 不打包 FFmpeg；没有可用的 `ffmpeg.exe` / `ffprobe.exe` 时无法执行 PSNR/SSIM/XPSNR，也无法解码视频供 VMAFx 评分。
+- 图片模式暂时只评静态图；动画 AVIF/WebP/GIF/JXL 会提示抽帧或按视频处理。图片解码依赖宿主 FFmpeg 的 AV1/JXL/HEIF 等解码器，插件不捆绑这些解码器。
+- 不打包 FFmpeg；没有可用的 `ffmpeg.exe` / `ffprobe.exe` 时无法执行 PSNR/SSIM/XPSNR，也无法解码视频或图片供 VMAFx 评分。
 
 ## 许可证
 

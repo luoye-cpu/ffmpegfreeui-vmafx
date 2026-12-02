@@ -2,6 +2,8 @@
 
 `main.cpp` 是 FFmpegFreeUI 插件使用的媒体模式评分器。它不包装 `vmaf.exe` CLI，而是通过 ffmpeg 管道读取 `yuv420p` / `yuv420p10le`，直接调用 libvmaf/vmafx API，输出 JSONL 进度和汇总 JSON。
 
+从 0.2.1 起还支持静态图片：`--image` 强制图片模式；省略时两路扩展名都是图片会自动进入图片模式。图片不会走视频解码器，也不允许和视频混评。AVIF 的 RGB/YUV、JPEG 的 BT.601 全范围、JPEG XL 的 XYB→RGB 都用显式 `zscale` 色彩链处理，细节见 [`docs/images.md`](../../docs/images.md)。
+
 同一份源码有三种构建：
 
 | 构建 | 宏 | 解码 | 用途 |
@@ -52,5 +54,5 @@ g++ -std=c++17 -O2 -DNDEBUG `
 
 - stdout：每行一个 JSON 对象，`event` 为 `progress` 或 `result`
 - 退出码：0 成功；非 0 时 stderr 带错误信息
-- 支持的输入：SDR/HDR、8/10-bit、yuv420p/yuv420p10le；具体选项见 `main.cpp` 的参数解析
-- 结果字段：`backend`（`cuda` / `hip` / `sycl` / `cpu`）、`decode`（`cuda` / `pipe`）、`device`、`pooled_metrics`、`metadata`（CUDA 零拷贝有 `available=true`，其余为 `available=false`）
+- 支持的输入：SDR/HDR、8/10-bit、yuv420p/yuv420p10le；静态图片格式见 `docs/images.md`
+- 结果字段：`backend`（`cuda` / `hip` / `sycl` / `cpu`）、`kind`（`video` / `image`）、`decode`（`cuda` / `pipe` / `image`）、`device`、`pooled_metrics`、`metadata`（CUDA 零拷贝有 `available=true`，其余为 `available=false`）

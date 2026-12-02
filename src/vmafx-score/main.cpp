@@ -54,8 +54,10 @@ extern "C" {
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cwctype>
 #include <deque>
 #include <cmath>
 #include <cstdint>
@@ -71,7 +73,7 @@ extern "C" {
 
 namespace fs = std::filesystem;
 
-static const char *kVersion = "0.2.0";
+static const char *kVersion = "0.2.1";
 
 #if defined(VMAFX_ENABLE_SYCL)
 static const char *kGpuBackend = "sycl";
@@ -267,8 +269,99 @@ struct VideoInfo {
     std::string color_primaries;
     std::string color_transfer;
     std::string color_space;
+    std::string codec_name;
+    std::string format_name;
     long long nb_frames = 0;
+    bool is_image = false;
+    bool animated = false;
+    bool is_rgb = false;
 };
+
+static std::string ascii_lower(std::string s)
+{
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return (char)std::tolower(c); });
+    return s;
+}
+
+static std::wstring lower_extension(const std::wstring &path)
+{
+    std::wstring ext = fs::path(path).extension().wstring();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](wchar_t c) { return (wchar_t)std::towlower(c); });
+    return ext;
+}
+
+static bool is_image_path(const std::wstring &path)
+{
+    static const wchar_t *const extensions[] = {
+        L".avif", L".avifs", L".jxl", L".jpg", L".jpeg", L".jpe", L".jfif",
+        L".png", L".apng", L".webp", L".bmp", L".dib", L".tif", L".tiff",
+        L".gif", L".heic", L".heif", L".hif", L".jp2", L".j2k", L".j2c",
+        L".jpx", L".jpf", L".ico", L".tga", L".exr", L".hdr", L".pfm", L".qoi",
+    };
+    const std::wstring ext = lower_extension(path);
+    for (const wchar_t *candidate : extensions) {
+        if (ext == candidate) return true;
+    }
+    return false;
+}
+
+static bool is_rgb_pix_fmt(const std::string &pix_fmt)
+{
+    const std::string p = ascii_lower(pix_fmt);
+    return p.rfind("rgb", 0) == 0 || p.rfind("bgr", 0) == 0 || p.rfind("argb", 0) == 0 ||
+           p.rfind("abgr", 0) == 0 || p.rfind("0rgb", 0) == 0 || p.rfind("0bgr", 0) == 0 ||
+           p.find("gbr") != std::string::npos || p.find("gbrap") != std::string::npos ||
+           p == "pal8" || p == "pal" || p.rfind("gray", 0) == 0 || p.rfind("ya", 0) == 0 ||
+           p == "monob" || p == "monow";
+}
+
+static bool is_xyb_pix_fmt(const std::string &pix_fmt)
+{
+    return ascii_lower(pix_fmt).find("xyb") != std::string::npos;
+}
+
+static bool has_alpha_pix_fmt(const std::string &pix_fmt)
+{
+    const std::string p = ascii_lower(pix_fmt);
+    return p.find("rgba") != std::string::npos || p.find("bgra") != std::string::npos ||
+           p.find("argb") != std::string::npos || p.find("abgr") != std::string::npos ||
+           p.find("gbrap") != std::string::npos || p.rfind("ya", 0) == 0;
+}
+
+// zscale accepts RGB, YUV and some grey layouts, but not palette or every
+// grey/alpha spelling.  Expanding these to packed RGB before the colour
+// transform keeps a paletted PNG from being read as if its indices were YUV.
+static bool needs_rgb_expand(const std::string &pix_fmt)
+{
+    const std::string p = ascii_lower(pix_fmt);
+    return p == "pal8" || p == "pal" || p.rfind("gray", 0) == 0 || p.rfind("ya", 0) == 0 ||
+           p == "monob" || p == "monow" || (is_rgb_pix_fmt(p) && has_alpha_pix_fmt(p));
+}
+
+static bool is_high_bit_pix_fmt(const std::string &pix_fmt)
+{
+    const std::string p = ascii_lower(pix_fmt);
+    return p.find("10") != std::string::npos || p.find("12") != std::string::npos ||
+           p.find("14") != std::string::npos || p.find("16") != std::string::npos;
+}
+
+static bool is_image_format(const std::string &format_name)
+{
+    const std::string f = ascii_lower(format_name);
+    return f.find("avif") != std::string::npos || f.find("jpegxl") != std::string::npos ||
+           f.find("jxl") != std::string::npos || f.find("png_pipe") != std::string::npos ||
+           f.find("jpeg_pipe") != std::string::npos || f.find("webp_pipe") != std::string::npos ||
+           f.find("gif") != std::string::npos || f.find("bmp_pipe") != std::string::npos ||
+           f.find("tiff_pipe") != std::string::npos || f.find("image2") != std::string::npos;
+}
+
+static bool is_hdr_transfer_name(const std::string &trc)
+{
+    const std::string t = ascii_lower(trc);
+    return t == "smpte2084" || t == "pq" || t == "arib-std-b67" || t == "hlg";
+}
 
 static double parse_rate(const std::string &s)
 {
@@ -290,7 +383,8 @@ static VideoInfo probe_video(const std::wstring &ffprobe, const std::wstring &pa
     std::wstring cmd = quote_arg(ffprobe) +
         L" -v error -select_streams v:0 -show_entries "
         L"stream=width,height,pix_fmt,avg_frame_rate,r_frame_rate,nb_frames,"
-        L"color_range,color_primaries,color_transfer,color_space "
+        L"codec_name,color_range,color_primaries,color_transfer,color_space"
+        L":format=format_name "
         L"-of default=noprint_wrappers=1 " + quote_arg(path);
     DWORD code = 0;
     std::string out = run_capture(cmd, code);
@@ -310,6 +404,8 @@ static VideoInfo probe_video(const std::wstring &ffprobe, const std::wstring &pa
         else if (k == "avg_frame_rate") vi.fps = parse_rate(v);
         else if (k == "r_frame_rate" && vi.fps <= 0.0) vi.fps = parse_rate(v);
         else if (k == "nb_frames") { try { vi.nb_frames = std::stoll(v); } catch (...) {} }
+        else if (k == "codec_name") vi.codec_name = v;
+        else if (k == "format_name") vi.format_name = v;
         else if (k == "color_range") vi.color_range = v;
         else if (k == "color_primaries") vi.color_primaries = v;
         else if (k == "color_transfer") vi.color_transfer = v;
@@ -318,6 +414,9 @@ static VideoInfo probe_video(const std::wstring &ffprobe, const std::wstring &pa
     if (vi.pix_fmt.find("10") != std::string::npos) vi.bitdepth = 10;
     else if (vi.pix_fmt.find("12") != std::string::npos) vi.bitdepth = 12;
     else vi.bitdepth = 8;
+    vi.is_rgb = is_rgb_pix_fmt(vi.pix_fmt);
+    vi.is_image = is_image_path(path) || is_image_format(vi.format_name);
+    vi.animated = vi.is_image && vi.nb_frames > 1;
     if (vi.width <= 0 || vi.height <= 0)
         throw std::runtime_error("ffprobe returned no video dimensions");
     return vi;
@@ -612,6 +711,7 @@ static bool color_complete(const VmafColor &c)
 struct ScoreOptions {
     std::wstring ref, dist, model, json, ffmpeg, ffprobe;
     bool raw = false;
+    bool image = false;
     int width = 0, height = 0;
     int bitdepth = 0;
     std::string pix_fmt;
@@ -627,6 +727,109 @@ struct ScoreOptions {
     std::string color_range_ref, color_primaries_ref, color_trc_ref, color_matrix_ref;
     std::string color_range_dist, color_primaries_dist, color_trc_dist, color_matrix_dist;
 };
+
+// ---------------------------------------------------------------------------
+// Still-image colour and decode
+//
+// Images are not videos with one frame: JPEG and PNG are full-range RGB, AVIF
+// and JPEG XL may be RGB or YUV, and the JXL XYB transform is already undone by
+// the decoder.  Never let swscale guess the matrix, and never feed RGB samples
+// to a YUV model by renaming the plane.  The filter below states the input
+// colour and writes the limited-range Y'CbCr the model was trained on.
+// ---------------------------------------------------------------------------
+
+struct ImageColorSpec {
+    std::string range;
+    std::string matrix;
+    std::string transfer;
+    std::string primaries;
+};
+
+static std::string image_range(const std::string &tag, const VideoInfo &info)
+{
+    const std::string v = ascii_lower(tag);
+    if (v == "full" || v == "pc" || v == "jpeg") return "full";
+    if (v == "limited" || v == "tv" || v == "mpeg") return "limited";
+    if (info.is_rgb || ascii_lower(info.pix_fmt).rfind("yuvj", 0) == 0) return "full";
+    return "limited";
+}
+
+static std::string image_matrix(const std::string &tag, const VideoInfo &info, bool hdr_output)
+{
+    const std::string v = ascii_lower(tag);
+    if (v == "gbr" || v == "rgb" || v.empty() || v == "unknown") {
+        if (info.is_rgb) return {};
+        if (info.codec_name == "mjpeg" || info.codec_name == "jpeg" ||
+            info.format_name.find("jpeg_pipe") != std::string::npos)
+            return "bt470bg";
+        return hdr_output ? "bt2020nc" : "bt709";
+    }
+    return v;
+}
+
+static std::string image_transfer(const std::string &tag, const VideoInfo &info, bool hdr_output)
+{
+    const std::string v = ascii_lower(tag);
+    if (!v.empty() && v != "unknown" && v != "unspecified") return v;
+    if (info.is_rgb) return "iec61966-2-1";
+    if (info.codec_name == "mjpeg" || info.codec_name == "jpeg" ||
+        info.format_name.find("jpeg_pipe") != std::string::npos)
+        return "iec61966-2-1";
+    return hdr_output ? "smpte2084" : "bt709";
+}
+
+static std::string image_primaries(const std::string &tag, const VideoInfo &, bool hdr_output)
+{
+    const std::string v = ascii_lower(tag);
+    if (!v.empty() && v != "unknown" && v != "unspecified") return v;
+    return hdr_output ? "bt2020" : "bt709";
+}
+
+static ImageColorSpec image_color_spec(const VideoInfo &info, const ScoreOptions &opt, bool ref,
+                                       bool hdr_output)
+{
+    ImageColorSpec c;
+    const std::string &range_tag = ref ? opt.color_range_ref : opt.color_range_dist;
+    const std::string &matrix_tag = ref ? opt.color_matrix_ref : opt.color_matrix_dist;
+    const std::string &trc_tag = ref ? opt.color_trc_ref : opt.color_trc_dist;
+    const std::string &primaries_tag = ref ? opt.color_primaries_ref : opt.color_primaries_dist;
+    c.range = image_range(range_tag.empty() ? info.color_range : range_tag, info);
+    c.matrix = image_matrix(matrix_tag.empty() ? info.color_space : matrix_tag, info, hdr_output);
+    c.transfer = image_transfer(trc_tag.empty() ? info.color_transfer : trc_tag, info, hdr_output);
+    c.primaries = image_primaries(primaries_tag.empty() ? info.color_primaries : primaries_tag,
+                                  info, hdr_output);
+    return c;
+}
+
+static std::wstring build_image_ffmpeg_command(const std::wstring &ffmpeg, const std::wstring &input,
+                                               int out_w, int out_h, const std::wstring &pix_fmt,
+                                               const ImageColorSpec &color, bool hdr_output,
+                                               bool do_scale, bool expand_rgb, bool expand_high)
+{
+    std::wstring filter = L"setpts=PTS-STARTPTS,";
+    if (expand_rgb) filter += expand_high ? L"format=rgb48le," : L"format=rgb24,";
+    filter += L"pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:black,zscale=";
+    if (!color.matrix.empty()) filter += L"matrixin=" + from_utf8(color.matrix) + L":";
+    filter += L"rangein=" + from_utf8(color.range) + L":";
+    filter += L"transferin=" + from_utf8(color.transfer) + L":";
+    filter += L"primariesin=" + from_utf8(color.primaries) + L":";
+    if (do_scale) {
+        filter += L"w=" + std::to_wstring(out_w) + L":h=" + std::to_wstring(out_h) +
+                  L":filter=lanczos:";
+    }
+    filter += std::wstring(L"matrix=") + (hdr_output ? L"bt2020nc" : L"bt709") +
+              L":range=limited:transfer=" + (hdr_output ? L"smpte2084" : L"bt709") +
+              L":primaries=" + (hdr_output ? L"bt2020" : L"bt709") +
+              L",format=" + pix_fmt;
+
+    std::wstring cmd = quote_arg(ffmpeg) + L" -hide_banner -loglevel error -nostdin";
+    cmd += L" -i " + quote_arg(input);
+    cmd += L" -map 0:v:0 -an -sn -dn -frames:v 1 -vf ";
+    cmd += quote_arg(filter);
+    cmd += L" -f rawvideo -pix_fmt " + pix_fmt + L" pipe:1";
+    return cmd;
+}
+
 
 static void copy_picture(VmafPicture &pic, const std::vector<uint8_t> &buf)
 {
@@ -2017,13 +2220,38 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
 
     const std::string model_json = read_text_file(opt.model);
     const bool hdr_model = model_is_hdr(model_json);
+    const bool image = opt.image;
+    if (image) {
+        if (ref_info.animated || dist_info.animated)
+            throw std::runtime_error(
+                "animated images are not supported yet: extract the frames or compare them as a video");
+        if (is_xyb_pix_fmt(ref_info.pix_fmt) || is_xyb_pix_fmt(dist_info.pix_fmt))
+            throw std::runtime_error(
+                "XYB is an internal JPEG XL transform, not a transport pixel format; "
+                "decode the image to RGB before scoring");
+        if (!ref_info.is_image && !dist_info.is_image && !ref_info.is_rgb && !dist_info.is_rgb)
+            throw std::runtime_error("--image was given but ffprobe found no still-image input");
+    }
+    const std::string source_ref_trc =
+        opt.color_trc_ref.empty() ? ref_info.color_transfer : opt.color_trc_ref;
+    const std::string source_dist_trc =
+        opt.color_trc_dist.empty() ? dist_info.color_transfer : opt.color_trc_dist;
+    const bool source_hdr = is_hdr_transfer_name(source_ref_trc) || is_hdr_transfer_name(source_dist_trc);
+    const bool image_hdr = hdr_model || (image && source_hdr);
     const int hdr_display = hdr_model ? model_display_resolution(model_json) : 0;
     const int hdr_target_bpc =
         hdr_model && model_target_bit_depth(model_json) > 0 ? model_target_bit_depth(model_json) : 16;
 
-    const int out_w = opt.scale_w > 0 ? opt.scale_w : (opt.width > 0 ? opt.width : ref_info.width);
-    const int out_h = opt.scale_h > 0 ? opt.scale_h : (opt.height > 0 ? opt.height : ref_info.height);
+    int out_w = opt.scale_w > 0 ? opt.scale_w : (opt.width > 0 ? opt.width : ref_info.width);
+    int out_h = opt.scale_h > 0 ? opt.scale_h : (opt.height > 0 ? opt.height : ref_info.height);
     if (out_w <= 0 || out_h <= 0) throw std::runtime_error("invalid output dimensions");
+    // zscale refuses a 4:2:0 output with an odd dimension. Still images can be
+    // any size, so pad one row/column of black and score the padded frame; the
+    // reference and distorted sides get the same treatment.
+    if (image) {
+        out_w += out_w & 1;
+        out_h += out_h & 1;
+    }
 
     // The pipe hands VMAFx `out_w`x`out_h` pictures; a conversion_target model
     // then scales them to its display resolution. The CUDA device pool must be
@@ -2034,35 +2262,56 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
     if (hdr_model) hdr_target_size(out_w, out_h, hdr_display, model_w, model_h);
 
     std::string pix_fmt = opt.pix_fmt;
-    if (pix_fmt.empty()) pix_fmt = (hdr_model || ref_info.bitdepth > 8) ? "yuv420p10le" : "yuv420p";
+    if (pix_fmt.empty())
+        pix_fmt = (image_hdr || ref_info.bitdepth > 8) ? "yuv420p10le" : "yuv420p";
     if (pix_fmt != "yuv420p" && pix_fmt != "yuv420p10le")
         throw std::runtime_error("only yuv420p and yuv420p10le are supported");
     const int bitdepth = pix_fmt == "yuv420p10le" ? 10 : 8;
 
-    // Colorimetry: explicit CLI wins, then container metadata.
+    // Colorimetry: explicit CLI wins, then container metadata. For images the
+    // pipe carries the filter's output, not the source's RGB/YUV description;
+    // stating the source description here would make a conversion_target model
+    // reinterpret limited-range BT.709 as full-range RGB.
     VmafColor ref_color{}, dist_color{};
-    ref_color.range = map_range(opt.color_range_ref.empty() ? ref_info.color_range : opt.color_range_ref);
-    ref_color.primaries = map_primaries(opt.color_primaries_ref.empty() ? ref_info.color_primaries : opt.color_primaries_ref);
-    ref_color.trc = map_trc(opt.color_trc_ref.empty() ? ref_info.color_transfer : opt.color_trc_ref);
-    ref_color.matrix = map_matrix(opt.color_matrix_ref.empty() ? ref_info.color_space : opt.color_matrix_ref);
-    dist_color.range = map_range(opt.color_range_dist.empty() ? dist_info.color_range : opt.color_range_dist);
-    dist_color.primaries = map_primaries(opt.color_primaries_dist.empty() ? dist_info.color_primaries : opt.color_primaries_dist);
-    dist_color.trc = map_trc(opt.color_trc_dist.empty() ? dist_info.color_transfer : opt.color_trc_dist);
-    dist_color.matrix = map_matrix(opt.color_matrix_dist.empty() ? dist_info.color_space : opt.color_matrix_dist);
+    if (image) {
+        ref_color.range = dist_color.range = VMAF_COLOR_RANGE_LIMITED;
+        if (image_hdr) {
+            ref_color.primaries = dist_color.primaries = VMAF_COLOR_PRIMARIES_BT2020;
+            ref_color.trc = dist_color.trc = VMAF_COLOR_TRC_SMPTE2084;
+            ref_color.matrix = dist_color.matrix = VMAF_COLOR_MATRIX_BT2020_NCL;
+        } else {
+            ref_color.primaries = dist_color.primaries = VMAF_COLOR_PRIMARIES_BT709;
+            ref_color.trc = dist_color.trc = VMAF_COLOR_TRC_BT709;
+            ref_color.matrix = dist_color.matrix = VMAF_COLOR_MATRIX_BT709;
+        }
+    } else {
+        ref_color.range = map_range(opt.color_range_ref.empty() ? ref_info.color_range : opt.color_range_ref);
+        ref_color.primaries = map_primaries(opt.color_primaries_ref.empty() ? ref_info.color_primaries : opt.color_primaries_ref);
+        ref_color.trc = map_trc(opt.color_trc_ref.empty() ? ref_info.color_transfer : opt.color_trc_ref);
+        ref_color.matrix = map_matrix(opt.color_matrix_ref.empty() ? ref_info.color_space : opt.color_matrix_ref);
+        dist_color.range = map_range(opt.color_range_dist.empty() ? dist_info.color_range : opt.color_range_dist);
+        dist_color.primaries = map_primaries(opt.color_primaries_dist.empty() ? dist_info.color_primaries : opt.color_primaries_dist);
+        dist_color.trc = map_trc(opt.color_trc_dist.empty() ? dist_info.color_transfer : opt.color_trc_dist);
+        dist_color.matrix = map_matrix(opt.color_matrix_dist.empty() ? dist_info.color_space : opt.color_matrix_dist);
+    }
 
     if (hdr_model) {
+        VmafColor ref_source{};
+        VmafColor dist_source{};
+        ref_source.trc = map_trc(source_ref_trc);
+        dist_source.trc = map_trc(source_dist_trc);
         if (!color_complete(ref_color) || !color_complete(dist_color))
             throw std::runtime_error(
                 "HDR model needs complete colorimetry for both inputs: "
                 "--color-range/--color-primaries/--color-trc/--color-matrix for ref and dist");
-        if (ref_color.trc == VMAF_COLOR_TRC_HLG || dist_color.trc == VMAF_COLOR_TRC_HLG)
+        if (ref_source.trc == VMAF_COLOR_TRC_HLG || dist_source.trc == VMAF_COLOR_TRC_HLG)
             throw std::runtime_error(
                 "HLG is not supported by HDR-VMAF v1.1.8; use an SDR model and treat the score as a lower bound");
-        if (ref_color.trc != dist_color.trc)
+        if (ref_source.trc != dist_source.trc)
             throw std::runtime_error(
                 "HDR model cannot compare different transfer characteristics "
                 "(reference and distorted must both be PQ); tone mapping is not implemented");
-    } else if (ref_color.trc == VMAF_COLOR_TRC_SMPTE2084 || ref_color.trc == VMAF_COLOR_TRC_HLG) {
+    } else if (source_hdr) {
         std::cerr << "warning: SDR model selected for HDR input; score is not meaningful\n";
     }
 
@@ -2190,6 +2439,19 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
         if (opt.raw) {
             ref_src = new RawSource(opt.ref, out_w, out_h, bitdepth);
             dist_src = new RawSource(opt.dist, out_w, out_h, bitdepth);
+        } else if (image) {
+            const ImageColorSpec ref_spec = image_color_spec(ref_info, opt, true, image_hdr);
+            const ImageColorSpec dist_spec = image_color_spec(dist_info, opt, false, image_hdr);
+            const std::wstring ref_cmd = build_image_ffmpeg_command(
+                ffmpeg, opt.ref, out_w, out_h, from_utf8(pix_fmt), ref_spec, image_hdr,
+                ref_info.width != out_w || ref_info.height != out_h,
+                needs_rgb_expand(ref_info.pix_fmt), is_high_bit_pix_fmt(ref_info.pix_fmt));
+            const std::wstring dist_cmd = build_image_ffmpeg_command(
+                ffmpeg, opt.dist, out_w, out_h, from_utf8(pix_fmt), dist_spec, image_hdr,
+                dist_info.width != out_w || dist_info.height != out_h,
+                needs_rgb_expand(dist_info.pix_fmt), is_high_bit_pix_fmt(dist_info.pix_fmt));
+            ref_src = new PipeSource(ref_cmd, out_w, out_h, bitdepth);
+            dist_src = new PipeSource(dist_cmd, out_w, out_h, bitdepth);
         } else {
             std::wstring ref_cmd = build_ffmpeg_command(
                 ffmpeg, opt.ref, out_w, out_h, from_utf8(pix_fmt), opt.trim_start, opt.trim_dur,
@@ -2281,12 +2543,17 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
 #else
         const char *backend_name = "cpu";
 #endif
+        const char *kind = image ? "image" : "video";
+        const char *metadata_reason =
+            image ? "still-image pipe carries no frame side data; HDR metadata is not reported for images"
+                  : "pipe decoding carries no frame side data; use CUDA zero-copy for the HDR metadata report";
         if (!opt.json.empty()) {
             std::ofstream out(fs::path(opt.json), std::ios::binary);
             if (!out) throw std::runtime_error("cannot open JSON output");
             out << "{\n";
             out << "  \"version\": \"vmafx-score " << kVersion << "\",\n";
             out << "  \"backend\": \"" << backend_name << "\",\n";
+            out << "  \"kind\": \"" << kind << "\",\n";
             out << "  \"decode\": \"" << decode_name << "\",\n";
             out << "  \"model\": \"" << json_escape(to_utf8(opt.model)) << "\",\n";
             out << "  \"width\": " << out_w << ",\n";
@@ -2305,12 +2572,13 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
             out << "\"max\": " << mx << ", ";
             out << "\"mean\": " << mean << ", ";
             out << "\"harmonic_mean\": " << hm << "}},\n";
-            out << "  \"metadata\": {\"available\": false, \"reason\": "
-                << "\"pipe decoding carries no frame side data; use CUDA zero-copy for the HDR metadata report\"}\n";
+            out << "  \"metadata\": {\"available\": false, \"reason\": \""
+                << metadata_reason << "\"}\n";
             out << "}\n";
         }
 
         std::cout << "{\"event\":\"result\",\"frames\":" << index
+                  << ",\"kind\":\"" << kind << "\""
                   << ",\"backend\":\"" << backend_name
                   << "\",\"decode\":\"" << decode_name
                   << "\",\"mean\":" << std::fixed << std::setprecision(6) << mean
@@ -2357,17 +2625,36 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
 
 static int do_score(const ScoreOptions &opt)
 {
+    ScoreOptions local = opt;
+    if (!local.raw) {
+        const bool ref_image = is_image_path(local.ref);
+        const bool dist_image = is_image_path(local.dist);
+        if (!local.image) {
+            if (ref_image && dist_image) {
+                local.image = true;
+            } else if (ref_image != dist_image) {
+                throw std::runtime_error(
+                    "cannot compare an image with a video; use two images or two videos");
+            }
+        }
+    }
+    if (local.raw && local.image)
+        throw std::runtime_error("--image cannot be combined with --raw");
+    if (local.image && local.decode_cuda) {
+        std::cerr << "warning: still images use the host decode + upload path; --decode cuda is ignored\n";
+        local.decode_cuda = false;
+    }
 #ifdef VMAFX_ZEROCOPY_CUDA
-    if (opt.decode_cuda && !opt.raw && !opt.gpu_off) {
+    if (local.decode_cuda && !local.raw && !local.gpu_off) {
         try {
-            return do_score_cuda_zero(opt);
+            return do_score_cuda_zero(local);
         } catch (const ZeroCopyUnavailable &e) {
             std::cerr << "warning: zero-copy CUDA path unavailable: " << e.what()
                       << "; falling back to pipe decode\n";
         }
     }
 #endif
-    return do_score_pipe(opt, opt.raw ? "raw" : "pipe");
+    return do_score_pipe(local, local.raw ? "raw" : (local.image ? "image" : "pipe"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2521,6 +2808,11 @@ static int wmain_impl(int argc, wchar_t **argv)
                   << ",\"fps\":" << vi.fps
                   << ",\"pix_fmt\":\"" << json_escape(vi.pix_fmt) << "\""
                   << ",\"bitdepth\":" << vi.bitdepth
+                  << ",\"kind\":\"" << (vi.is_image ? "image" : "video") << "\""
+                  << ",\"codec\":\"" << json_escape(vi.codec_name) << "\""
+                  << ",\"format\":\"" << json_escape(vi.format_name) << "\""
+                  << ",\"rgb\":" << (vi.is_rgb ? "true" : "false")
+                  << ",\"animated\":" << (vi.animated ? "true" : "false")
                   << ",\"color_range\":\"" << json_escape(vi.color_range) << "\""
                   << ",\"color_primaries\":\"" << json_escape(vi.color_primaries) << "\""
                   << ",\"color_transfer\":\"" << json_escape(vi.color_transfer) << "\""
@@ -2613,6 +2905,7 @@ static int wmain_impl(int argc, wchar_t **argv)
         else if (a == L"--ffmpeg") opt.ffmpeg = need_value(i, argc, argv);
         else if (a == L"--ffprobe") opt.ffprobe = need_value(i, argc, argv);
         else if (a == L"--raw") opt.raw = true;
+        else if (a == L"--image") opt.image = true;
         else if (a == L"--width") opt.width = std::stoi(need_value(i, argc, argv));
         else if (a == L"--height") opt.height = std::stoi(need_value(i, argc, argv));
         else if (a == L"--bitdepth") opt.bitdepth = std::stoi(need_value(i, argc, argv));

@@ -912,7 +912,7 @@ Partial Class VmafxQualityForm
         MTB_原视频文件路径.SelectionColor = Color.FromArgb(CByte(40), CByte(220), CByte(220), CByte(220))
         MTB_原视频文件路径.Size = New Size(517, 32)
         MTB_原视频文件路径.TabIndex = 14
-        MTB_原视频文件路径.WaterText = "原视频文件路径"
+        MTB_原视频文件路径.WaterText = "原视频 / 图片文件路径"
         MTB_原视频文件路径.WaterTextForeColor = Color.FromArgb(CByte(120), CByte(255), CByte(255), CByte(255))
         ' 
         ' JustEmptyControl5

@@ -986,13 +986,13 @@ Public Class VmafxQualityForm
     End Function
 
     Private Sub MB_选择原视频_Click(sender As Object, e As EventArgs) Handles MB_选择原视频.Click
-        Using d As New OpenFileDialog With {.Multiselect = False, .Filter = "所有文件|*.*"}
+        Using d As New OpenFileDialog With {.Multiselect = False, .Filter = "视频或图片|*.mp4;*.mkv;*.mov;*.webm;*.avi;*.ts;*.m2ts;*.avif;*.avifs;*.jxl;*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.apng;*.webp;*.bmp;*.dib;*.tif;*.tiff;*.gif;*.heic;*.heif;*.hif;*.jp2;*.j2k;*.j2c;*.jpx;*.jpf;*.ico;*.tga;*.exr;*.hdr;*.pfm;*.qoi|所有文件|*.*"}
             If d.ShowDialog(Me) = DialogResult.OK Then MTB_原视频文件路径.Text = d.FileName
         End Using
     End Sub
 
     Private Sub MB_添加对比视频_Click(sender As Object, e As EventArgs) Handles MB_添加对比视频.Click
-        Using d As New OpenFileDialog With {.Multiselect = True, .Filter = "所有文件|*.*"}
+        Using d As New OpenFileDialog With {.Multiselect = True, .Filter = "视频或图片|*.mp4;*.mkv;*.mov;*.webm;*.avi;*.ts;*.m2ts;*.avif;*.avifs;*.jxl;*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.apng;*.webp;*.bmp;*.dib;*.tif;*.tiff;*.gif;*.heic;*.heif;*.hif;*.jp2;*.j2k;*.j2c;*.jpx;*.jpf;*.ico;*.tga;*.exr;*.hdr;*.pfm;*.qoi|所有文件|*.*"}
             If d.ShowDialog(Me) = DialogResult.OK Then 添加文件(d.FileNames)
         End Using
     End Sub
@@ -1583,14 +1583,32 @@ Public Class VmafxQualityForm
         Return result
     End Function
 
+    Private Shared Function 是图片文件(path As String) As Boolean
+        If String.IsNullOrWhiteSpace(path) Then Return False
+        Select Case IO.Path.GetExtension(path).ToLowerInvariant()
+            Case ".avif", ".avifs", ".jxl", ".jpg", ".jpeg", ".jpe", ".jfif",
+                 ".png", ".apng", ".webp", ".bmp", ".dib", ".tif", ".tiff",
+                 ".gif", ".heic", ".heif", ".hif", ".jp2", ".j2k", ".j2c",
+                 ".jpx", ".jpf", ".ico", ".tga", ".exr", ".hdr", ".pfm", ".qoi"
+                Return True
+            Case Else
+                Return False
+        End Select
+    End Function
+
     Private Function 构建Vmaf评分参数(reference As String, distorted As String, startTime As String, duration As String,
                                       tempPath As String, referenceInfo As 视频流信息, distortedInfo As 视频流信息) As List(Of String)
+        Dim imageMode = 是图片文件(reference) AndAlso 是图片文件(distorted)
+        If 是图片文件(reference) <> 是图片文件(distorted) Then
+            Throw New InvalidOperationException("图片只能和图片对比，不能和视频混评")
+        End If
         Dim modelPath = ScorerRun.ResolveModelPath(本轮Vmaf模型?.ModelValue)
         Dim args As New List(Of String) From {
             "score", "--ref", reference, "--dist", distorted,
             "--model", modelPath, "--json", tempPath,
             "--ffmpeg", 获取FFmpeg文件名(), "--ffprobe", ScorerRun.FfprobePath
         }
+        If imageMode Then args.Add("--image")
 
         If 加速后端 <> ScorerRun.BackendCpu Then
             ' SYCL 构建由 ONEAPI_DEVICE_SELECTOR 选卡，旧评分器不认识 --device。
@@ -1598,8 +1616,9 @@ Public Class VmafxQualityForm
                 args.Add("--device")
                 args.Add(加速设备.ToString(CultureInfo.InvariantCulture))
             End If
-            If 加速后端 = ScorerRun.BackendCuda Then
-                ' 零拷贝评分器优先走 CUDA 设备帧；不支持时会自行回退 pipe。
+            If 加速后端 = ScorerRun.BackendCuda AndAlso Not imageMode Then
+                ' 零拷贝评分器优先走 CUDA 设备帧；静止图片没有视频解码器，
+                ' 走主机解码 + 上传，避免把图片当视频打开。
                 args.Add("--decode")
                 args.Add("cuda")
                 args.Add("--cuda-device")
@@ -1609,18 +1628,18 @@ Public Class VmafxQualityForm
 
         Dim polygonRate = 解析帧率值(获取FFMetrics帧率参数(distortedInfo))
         Dim startSeconds = 解析秒数(startTime)
-        If startSeconds > 0 Then
+        If Not imageMode AndAlso startSeconds > 0 Then
             args.Add("--trim-start")
             args.Add(startSeconds.ToString("0.######", CultureInfo.InvariantCulture))
         End If
         Dim durationSeconds = 解析秒数(duration)
-        If durationSeconds > 0 Then
+        If Not imageMode AndAlso durationSeconds > 0 Then
             args.Add("--trim-duration")
             args.Add(durationSeconds.ToString("0.######", CultureInfo.InvariantCulture))
         End If
 
         Dim subsample = 获取Vmaf帧间隔(获取下拉框文本(MCB_SubSample, "1"))
-        If subsample > 1 Then
+        If Not imageMode AndAlso subsample > 1 Then
             args.Add("--subsample")
             args.Add(subsample.ToString(CultureInfo.InvariantCulture))
         End If
@@ -1900,6 +1919,9 @@ Public Class VmafxQualityForm
 
         Dim frameLimit = 获取FFMetrics帧数限制(duration, durationFrameRate)
         If frameLimit > 0 Then arg.Append("-frames:v ").Append(frameLimit.ToString(CultureInfo.InvariantCulture)).Append(" "c)
+        If frameLimit <= 0 AndAlso (是图片文件(reference) OrElse 是图片文件(distorted)) Then
+            arg.Append("-frames:v 1 ")
+        End If
 
         Dim filter As String
         Dim finalPixelFormat = If(使用VmafCuda,
@@ -1957,7 +1979,7 @@ Public Class VmafxQualityForm
         arg.Append(If(优先硬解, "-hwaccel auto ", "-hwaccel none "))
         If seekTime <> "" Then
             arg.Append("-ss ").Append(seekTime).Append(" -noaccurate_seek ")
-        ElseIf Not String.IsNullOrWhiteSpace(inputFrameRate) Then
+        ElseIf Not 是图片文件(file) AndAlso Not String.IsNullOrWhiteSpace(inputFrameRate) Then
             arg.Append("-r ").Append(引用参数(inputFrameRate.Trim())).Append(" "c)
         End If
         arg.Append("-i ").Append(引用参数(file)).Append(" "c)
