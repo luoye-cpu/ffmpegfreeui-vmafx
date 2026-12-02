@@ -58,6 +58,8 @@ JPEG XL 的 XYB 是编码端的内部颜色变换，不是解码后的传输像�
 
 图片转成 rawvideo 管道后不再携带 frame side data，因此评分器单独探测元数据，不把它混入 VMAF 像素分数：
 
+- 图片没有动态帧序列，视频的 base-HDR 动态剥离不适用于图片；这里的报告只覆盖静态 mastering display / MaxCLL/MaxFALL 和容器里的 DoVi 配置。
+
 - 先用 `ffprobe -show_frames -show_streams -show_entries ...side_data_list` 读取 demuxer/decoder 暴露的 mastering display、content light level、DoVi 配置和 HDR10+ side data。
 - 再扫描 AVIF/HEIC/JXL 等 ISOBMFF 容器的 `mdcv` / `clli` / `dvcC` / `dvvC` box，以及 PNG 的 `mDCv` / `cLLi` chunk；即使 FFmpeg 没有把静态 HDR 元数据暴露成 side data，也能报告容器里实际写入的值。
 - JSON 的 `metadata` 复用视频零拷贝报告的核心字段：`available`、`frames_with_metadata`、`coverage`、`mean_score`、`mean_error`、`presence_mismatch_frames`、`mastering_display_frames`、`content_light_frames`、`dovi_frames`、`hdr10plus_frames` 和 `components`，并附加 `reference` / `distorted` 两侧的原始 mastering/CLL 明细。

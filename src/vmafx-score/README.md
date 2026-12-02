@@ -2,7 +2,7 @@
 
 `main.cpp` 是 FFmpegFreeUI 插件使用的媒体模式评分器。它不包装 `vmaf.exe` CLI，而是通过 ffmpeg 管道读取 `yuv420p` / `yuv420p10le`，直接调用 libvmaf/vmafx API，输出 JSONL 进度和汇总 JSON。
 
-从 0.2.1 起还支持静态图片：`--image` 强制图片模式；省略时两路扩展名都是图片会自动进入图片模式。图片不会走视频解码器，也不允许和视频混评。AVIF 的 RGB/YUV、JPEG 的 BT.601 全范围、JPEG XL 的 XYB→RGB 都用显式 `zscale` 色彩链处理，细节见 [`docs/images.md`](../../docs/images.md)。0.2.2 起图片模式会额外输出 HDR 静态元数据报告。
+从 0.2.1 起还支持静态图片：`--image` 强制图片模式；省略时两路扩展名都是图片会自动进入图片模式。图片不会走视频解码器，也不允许和视频混评。AVIF 的 RGB/YUV、JPEG 的 BT.601 全范围、JPEG XL 的 XYB→RGB 都用显式 `zscale` 色彩链处理，细节见 [`docs/images.md`](../../docs/images.md)。0.2.2 起图片模式会额外输出 HDR 静态元数据报告；0.2.3 起 HDR 视频默认使用 base-HDR 动态元数据剥离。
 
 同一份源码有三种构建：
 
@@ -16,7 +16,7 @@
 
 HDR-VMAF 在 CUDA 构建下不再强制 CPU。CUDA 零拷贝路径在设备侧把 10-bit P010 PQ/BT.2020 转成模型要求的 16-bit ICtCp，并按模型显示尺寸缩放（4K → 1080 也在 GPU）；普通 CUDA 构建仍走“主机 zimg 转换 → 上传设备池”。HIP/SYCL 构建现在也启用 GPU 特征路径（`use_gpu = !gpu_off`），输入 10-bit 主机帧由 VMAFx 转成模型 target 后上传设备。
 
-CUDA 零拷贝路径还会逐帧解析 `AVFrame` 的 Dolby Vision RPU、HDR10+、mastering display、MaxCLL/MaxFALL，输出独立的 `metadata` 保真报告；它不改变 VMAF 分数。设计见 [`docs/hdr-metadata.md`](../../docs/hdr-metadata.md)。
+CUDA 零拷贝路径默认按 Netflix HDR-VMAF 的 format-agnostic 语义走 base-HDR：在 decoded frame、packet 和 coded side data 三处移除 Dolby Vision RPU / HDR10+ 动态元数据，只评基础 HDR10 像素；静态 mastering display / MaxCLL/MaxFALL 保留用于诊断。DoVi profile 5 没有 HDR10 base layer，会被明确拒绝；profile 7/8 允许剥离后评分。需要旧的完整动态报告时加 `--keep-dynamic-hdr`。设计见 [`docs/hdr-metadata.md`](../../docs/hdr-metadata.md)。
 
 ## 依赖
 

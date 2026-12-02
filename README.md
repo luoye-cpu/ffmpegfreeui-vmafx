@@ -142,7 +142,7 @@ dotnet build .\src\plugin\VmafxBridge.vbproj -c Release `
 - 当前 SYCL 评分器二进制不认识 `--device`，因此选卡靠 `ONEAPI_DEVICE_SELECTOR` 和 `sycl-ls`；未在 Intel GPU 上实测。
 - HDR-VMAF 在 CUDA 零拷贝路径上已改为设备侧 10-bit P010 → 16-bit ICtCp，并按模型显示尺寸做 GPU 缩放；缩放 luma 用双线性，主机 zimg 下采样用 Lanczos、上采样用 bicubic，因此 4K→1080 自评约 99.75，同尺寸路径约 99.9995。
 - HDR-VMAF 在 HIP/SYCL 上已启用 GPU 特征路径；10-bit 主机帧由 VMAFx 转成模型 target 后上传设备。真实 AMD/Intel 硬件尚未验收。
-- Dolby Vision RPU / HDR10+ / mastering display / MaxCLL/MaxFALL 已在 CUDA 零拷贝路径解析为独立 `metadata_score`，默认不改变 VMAF；图片模式也会从 ffprobe 和 AVIF/PNG 容器字段生成同类报告。pipe 视频没有 frame side data，返回 `metadata.available=false`。
+- HDR 视频默认按 Netflix HDR-VMAF 的 format-agnostic 语义走 base-HDR：CUDA 零拷贝路径在 frame / packet / coded side data 三处移除 Dolby Vision RPU 和 HDR10+ 动态元数据，只评基础 HDR10 像素；静态 mastering display / MaxCLL/MaxFALL 保留用于诊断。DoVi profile 5 没有 HDR10 base layer，会被拒绝；profile 7/8 允许剥离后评分。`--keep-dynamic-hdr` 可恢复旧的完整动态报告。图片模式仍从 ffprobe 和 AVIF/PNG 容器字段生成静态元数据报告；pipe 视频没有 frame side data，返回 `metadata.available=false`。
 - HDR/SDR 混合 transfer 会被拒绝；HLG 明确拒绝（HDR-VMAF v1.1.8 不支持）。
 - 图片模式暂时只评静态图；动画 AVIF/WebP/GIF/JXL 会提示抽帧或按视频处理。图片解码依赖宿主 FFmpeg 的 AV1/JXL/HEIF 等解码器，插件不捆绑这些解码器。
 - 不打包 FFmpeg；没有可用的 `ffmpeg.exe` / `ffprobe.exe` 时无法执行 PSNR/SSIM/XPSNR，也无法解码视频或图片供 VMAFx 评分。

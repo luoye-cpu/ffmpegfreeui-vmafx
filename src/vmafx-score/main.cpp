@@ -73,7 +73,7 @@ extern "C" {
 
 namespace fs = std::filesystem;
 
-static const char *kVersion = "0.2.2";
+static const char *kVersion = "0.2.3";
 
 #if defined(VMAFX_ENABLE_SYCL)
 static const char *kGpuBackend = "sycl";
@@ -703,6 +703,81 @@ static ImageHdrMetadata probe_image_hdr_metadata(const std::wstring &ffprobe,
     return m;
 }
 
+struct DoviProbe {
+    bool present = false;
+    int profile = 0;
+    int level = 0;
+    bool bl = false;
+    bool el = false;
+};
+
+static DoviProbe parse_dovi_probe_flat(const std::string &flat)
+{
+    DoviProbe d;
+    std::istringstream in(flat);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = line.substr(0, eq);
+        if (key.find(".side_data.") == std::string::npos) continue;
+        const std::string leaf = key.substr(key.rfind('.') + 1);
+        const std::string value = line.substr(eq + 1);
+        unsigned v = 0;
+        if (leaf == "side_data_type") {
+            const std::string type = ascii_lower(unquote_ffprobe_value(value));
+            if (type.find("dovi") != std::string::npos ||
+                type.find("dolby vision") != std::string::npos)
+                d.present = true;
+        } else if (leaf == "dv_profile") {
+            if (parse_ffprobe_uint(value, v)) { d.present = true; d.profile = (int)v; }
+        } else if (leaf == "dv_level") {
+            if (parse_ffprobe_uint(value, v)) { d.present = true; d.level = (int)v; }
+        } else if (leaf == "bl_present_flag" || leaf == "dv_bl_present_flag") {
+            if (parse_ffprobe_uint(value, v)) { d.present = true; d.bl = v != 0; }
+        } else if (leaf == "el_present_flag" || leaf == "dv_el_present_flag") {
+            if (parse_ffprobe_uint(value, v)) { d.present = true; d.el = v != 0; }
+        }
+    }
+    return d;
+}
+
+// Fast probe used only when HDR base mode is active.  Stream side data is
+// normally enough for MP4/MKV; the one-frame fallback covers containers that
+// only expose the RPU header after decoding.
+static DoviProbe probe_dovi_profile(const std::wstring &ffprobe, const std::wstring &path)
+{
+    const std::wstring base = quote_arg(ffprobe) +
+        L" -v error -select_streams v:0 ";
+    try {
+        DWORD code = 0;
+        DoviProbe d = parse_dovi_probe_flat(run_capture(
+            base + L"-show_streams -show_entries stream=side_data_list -of flat " +
+                quote_arg(path), code));
+        if (d.present) return d;
+    } catch (...) {
+    }
+    try {
+        DWORD code = 0;
+        return parse_dovi_probe_flat(run_capture(
+            base + L"-read_intervals %+#1 -show_frames"
+                   L" -show_entries frame=side_data_list -of flat " +
+                quote_arg(path), code));
+    } catch (...) {
+        return {};
+    }
+}
+
+static void reject_dovi_profile5(int profile, const char *side)
+{
+    if (profile != 5) return;
+    throw std::runtime_error(
+        std::string("Dolby Vision profile 5 has no HDR10 base layer; ") + side +
+        " cannot be tested as a basic HDR10 stream. Use a profile 7/8 HDR10-compatible "
+        "source or a plain HDR10 encode.");
+}
+
 struct ImageHdrSummary {
     bool available = false;
     bool any = false;
@@ -1180,6 +1255,7 @@ struct ScoreOptions {
     unsigned subsample = 0;
     bool gpu_off = false;
     bool decode_cuda = false;
+    bool keep_dynamic_hdr = false;
     std::string backend;
     int device = -1;
     std::wstring cuda_device = L"0";
@@ -1416,6 +1492,56 @@ static enum AVPixelFormat cuda_get_format(AVCodecContext *, const enum AVPixelFo
     return AV_PIX_FMT_NONE;
 }
 
+// Netflix HDR-VMAF is format-agnostic and does not model display mapping.
+// Dynamic metadata (DoVi RPU / HDR10+) only changes that mapping, so the
+// base-HDR test deliberately removes it before VMAFx sees the frame.  Static
+// HDR10 mastering/CLL side data is left alone; it does not change pixels
+// either, but it remains useful in the diagnostic report.
+static void strip_dynamic_hdr_frame(AVFrame *frame)
+{
+    if (!frame) return;
+    av_frame_remove_side_data(frame, AV_FRAME_DATA_DOVI_METADATA);
+    av_frame_remove_side_data(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER);
+    av_frame_remove_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
+    av_frame_remove_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_VIVID);
+    av_frame_remove_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_SMPTE_2094_APP5);
+}
+
+static void strip_dynamic_hdr_packet(AVPacket *packet)
+{
+    if (!packet || !packet->side_data) return;
+    av_packet_side_data_remove(packet->side_data, &packet->side_data_elems,
+                               AV_PKT_DATA_DOVI_CONF);
+    av_packet_side_data_remove(packet->side_data, &packet->side_data_elems,
+                               AV_PKT_DATA_DYNAMIC_HDR10_PLUS);
+    av_packet_side_data_remove(packet->side_data, &packet->side_data_elems,
+                               AV_PKT_DATA_DYNAMIC_HDR_SMPTE_2094_APP5);
+}
+
+static void strip_dynamic_hdr_coded_side_data(AVCodecContext *dec)
+{
+    if (!dec || !dec->coded_side_data) return;
+    av_packet_side_data_remove(dec->coded_side_data, &dec->nb_coded_side_data,
+                               AV_PKT_DATA_DOVI_CONF);
+    av_packet_side_data_remove(dec->coded_side_data, &dec->nb_coded_side_data,
+                               AV_PKT_DATA_DYNAMIC_HDR10_PLUS);
+    av_packet_side_data_remove(dec->coded_side_data, &dec->nb_coded_side_data,
+                               AV_PKT_DATA_DYNAMIC_HDR_SMPTE_2094_APP5);
+}
+
+// Read the DoVi profile before the configuration record is stripped.  This is
+// the last-resort profile check when the ffprobe side-data probe is unavailable.
+static int dovi_conf_profile(const AVPacketSideData *sd, int count)
+{
+    if (!sd) return 0;
+    for (int i = 0; i < count; ++i) {
+        if (sd[i].type != AV_PKT_DATA_DOVI_CONF || !sd[i].data) continue;
+        if (sd[i].size < (int)sizeof(AVDOVIDecoderConfigurationRecord)) continue;
+        return ((const AVDOVIDecoderConfigurationRecord *)sd[i].data)->dv_profile;
+    }
+    return 0;
+}
+
 class CudaDecoder {
 public:
     CudaDecoder() = default;
@@ -1423,8 +1549,10 @@ public:
     CudaDecoder(const CudaDecoder &) = delete;
     CudaDecoder &operator=(const CudaDecoder &) = delete;
 
-    bool open(const std::wstring &path, AVBufferRef *hw, std::string &why)
+    bool open(const std::wstring &path, AVBufferRef *hw, std::string &why,
+              bool strip_dynamic = false)
     {
+        strip_dynamic_ = strip_dynamic;
         std::string utf8 = to_utf8(path);
         int ret = avformat_open_input(&fmt_, utf8.c_str(), nullptr, nullptr);
         if (ret < 0) {
@@ -1459,6 +1587,10 @@ public:
         }
         dec_->get_format = cuda_get_format;
         dec_->thread_count = 0;
+        if (strip_dynamic_) {
+            dovi_profile_ = dovi_conf_profile(dec_->coded_side_data, dec_->nb_coded_side_data);
+            strip_dynamic_hdr_coded_side_data(dec_);
+        }
         ret = avcodec_open2(dec_, codec, nullptr);
         if (ret < 0) {
             why = "avcodec_open2 failed: " + av_error_text(ret);
@@ -1482,7 +1614,19 @@ public:
         }
         for (;;) {
             int ret = avcodec_receive_frame(dec_, out);
-            if (ret == 0) return out;
+            if (ret == 0) {
+                if (strip_dynamic_) {
+                    const AVFrameSideData *dovi =
+                        av_frame_get_side_data(out, AV_FRAME_DATA_DOVI_METADATA);
+                    if (dovi && dovi->data) {
+                        const auto *header = av_dovi_get_header(
+                            (const AVDOVIMetadata *)dovi->data);
+                        if (header) dovi_profile_ = header->vdr_rpu_profile;
+                    }
+                    strip_dynamic_hdr_frame(out);
+                }
+                return out;
+            }
             if (ret == AVERROR_EOF) {
                 av_frame_free(&out);
                 return nullptr;
@@ -1518,6 +1662,9 @@ public:
                     av_packet_unref(pkt_);
                     continue;
                 }
+                if (!dovi_profile_)
+                    dovi_profile_ = dovi_conf_profile(pkt_->side_data, pkt_->side_data_elems);
+                if (strip_dynamic_) strip_dynamic_hdr_packet(pkt_);
                 ret = avcodec_send_packet(dec_, pkt_);
                 av_packet_unref(pkt_);
                 if (ret < 0 && ret != AVERROR(EAGAIN)) {
@@ -1537,7 +1684,10 @@ public:
         avformat_close_input(&fmt_);
         stream_ = -1;
         eof_ = false;
+        dovi_profile_ = 0;
     }
+
+    int dovi_profile() const { return dovi_profile_; }
 
 private:
     AVFormatContext *fmt_ = nullptr;
@@ -1545,6 +1695,8 @@ private:
     AVPacket *pkt_ = nullptr;
     int stream_ = -1;
     bool eof_ = false;
+    bool strip_dynamic_ = false;
+    int dovi_profile_ = 0;
 };
 
 static void sync_cuda_decode(CUcontext cuda_ctx)
@@ -1987,6 +2139,7 @@ static HdrMetadataError compare_hdr_metadata(const HdrMetadata &a, const HdrMeta
 }
 
 struct HdrMetadataSummary {
+    bool base_hdr = false;
     unsigned frames = 0;
     unsigned frames_with_metadata = 0;
     unsigned presence_mismatch_frames = 0;
@@ -2122,7 +2275,7 @@ struct ZeroCopySession {
         cu = nullptr;
     }
 
-    void open_inputs(const ScoreOptions &opt)
+    void open_inputs(const ScoreOptions &opt, bool strip_dynamic)
     {
         std::string device = to_utf8(opt.cuda_device);
         int ret = av_hwdevice_ctx_create(&hw, AV_HWDEVICE_TYPE_CUDA,
@@ -2135,9 +2288,9 @@ struct ZeroCopySession {
             throw ZeroCopyUnavailable("CUDA device context has no hwctx");
 
         std::string why;
-        if (!ref.open(opt.ref, hw, why))
+        if (!ref.open(opt.ref, hw, why, strip_dynamic))
             throw ZeroCopyUnavailable("reference: " + why);
-        if (!dist.open(opt.dist, hw, why))
+        if (!dist.open(opt.dist, hw, why, strip_dynamic))
             throw ZeroCopyUnavailable("distorted: " + why);
     }
 
@@ -2334,6 +2487,15 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
     VideoInfo dist_info = probe_video(ffprobe, opt.dist);
     const std::string model_json = read_text_file(opt.model);
     const bool hdr_model = model_is_hdr(model_json);
+    // Base-HDR policy: Netflix HDR-VMAF scores the signal, not display mapping.
+    // For HDR models remove dynamic metadata before VMAFx sees the frames.
+    const bool base_hdr = hdr_model && !opt.keep_dynamic_hdr;
+    if (base_hdr) {
+        const DoviProbe ref_dv = probe_dovi_profile(ffprobe, opt.ref);
+        const DoviProbe dist_dv = probe_dovi_profile(ffprobe, opt.dist);
+        reject_dovi_profile5(ref_dv.profile, "reference");
+        reject_dovi_profile5(dist_dv.profile, "distorted");
+    }
 
     // The HDR-VMAF conversion_target is a 16-bit ICtCp picture.  On the CUDA
     // zero-copy path we can reach it without a host round trip when the decoded
@@ -2412,9 +2574,10 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
     }
 
     ZeroCopySession session;
-    session.open_inputs(opt);
+    session.open_inputs(opt, base_hdr);
 
     HdrMetadataSummary meta_summary;
+    meta_summary.base_hdr = base_hdr;
 
     std::string why;
     AVFrame *rf = session.ref.next(why);
@@ -2432,6 +2595,10 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
     if (hdr_zero_copy) {
         validate_hdr_p010_frame(rf);
         validate_hdr_p010_frame(df);
+    }
+    if (base_hdr) {
+        reject_dovi_profile5(session.ref.dovi_profile(), "reference");
+        reject_dovi_profile5(session.dist.dovi_profile(), "distorted");
     }
     meta_summary.observe(rf, df);
     try {
@@ -2596,6 +2763,7 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
         out << "  \"version\": \"vmafx-score " << kVersion << "\",\n";
         out << "  \"backend\": \"cuda\",\n";
         out << "  \"decode\": \"cuda\",\n";
+        out << "  \"hdr_base\": " << (base_hdr ? "true" : "false") << ",\n";
         out << "  \"model\": \"" << json_escape(to_utf8(opt.model)) << "\",\n";
         if (!session.device_name.empty())
             out << "  \"device\": \"" << json_escape(session.device_name) << "\",\n";
@@ -2617,6 +2785,8 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
         out << "\"harmonic_mean\": " << hm << "}},\n";
         out << "  \"metadata\": {";
         out << "\"available\": true, ";
+        out << "\"dynamic_stripped\": " << (meta_summary.base_hdr ? "true" : "false") << ", ";
+        out << "\"policy\": \"" << (meta_summary.base_hdr ? "base-hdr" : "full") << "\", ";
         out << "\"frames_with_metadata\": " << meta_summary.frames_with_metadata << ", ";
         out << "\"coverage\": " << std::fixed << std::setprecision(6)
             << (meta_summary.frames ? (double)meta_summary.frames_with_metadata / meta_summary.frames : 0.0) << ", ";
@@ -2651,6 +2821,7 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
     std::cout << "{\"event\":\"result\",\"frames\":" << index
               << ",\"scored_frames\":" << scores.size()
               << ",\"backend\":\"cuda\",\"decode\":\"cuda\""
+              << ",\"hdr_base\":" << (base_hdr ? "true" : "false")
               << ",\"mean\":" << std::fixed << std::setprecision(6) << mean
               << ",\"min\":" << mn << ",\"max\":" << mx << ",\"harmonic_mean\":" << hm
               << ",\"metadata_score\":" << std::fixed << std::setprecision(6)
@@ -2682,6 +2853,13 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
     const std::string model_json = read_text_file(opt.model);
     const bool hdr_model = model_is_hdr(model_json);
     const bool image = opt.image;
+    const bool base_hdr = hdr_model && !opt.keep_dynamic_hdr;
+    if (base_hdr && !image && !opt.raw) {
+        const DoviProbe ref_dv = probe_dovi_profile(ffprobe, opt.ref);
+        const DoviProbe dist_dv = probe_dovi_profile(ffprobe, opt.dist);
+        reject_dovi_profile5(ref_dv.profile, "reference");
+        reject_dovi_profile5(dist_dv.profile, "distorted");
+    }
     if (image) {
         if (ref_info.animated || dist_info.animated)
             throw std::runtime_error(
@@ -3014,7 +3192,8 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
 #endif
         const char *kind = image ? "image" : "video";
         const char *metadata_reason =
-            "pipe decoding carries no frame side data; use CUDA zero-copy for the HDR metadata report";
+            base_hdr ? "base HDR mode: dynamic metadata is stripped; pipe decoding carries no frame side data"
+                     : "pipe decoding carries no frame side data; use CUDA zero-copy for the HDR metadata report";
         if (!opt.json.empty()) {
             std::ofstream out(fs::path(opt.json), std::ios::binary);
             if (!out) throw std::runtime_error("cannot open JSON output");
@@ -3023,6 +3202,7 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
             out << "  \"backend\": \"" << backend_name << "\",\n";
             out << "  \"kind\": \"" << kind << "\",\n";
             out << "  \"decode\": \"" << decode_name << "\",\n";
+            out << "  \"hdr_base\": " << (base_hdr && !image ? "true" : "false") << ",\n";
             out << "  \"model\": \"" << json_escape(to_utf8(opt.model)) << "\",\n";
             out << "  \"width\": " << out_w << ",\n";
             out << "  \"height\": " << out_h << ",\n";
@@ -3043,7 +3223,9 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
             if (image) {
                 write_image_metadata_json(out, ref_hdr_metadata, dist_hdr_metadata);
             } else {
-                out << "  \"metadata\": {\"available\": false, \"reason\": \""
+                out << "  \"metadata\": {\"available\": false, \"dynamic_stripped\": "
+                    << (base_hdr ? "true" : "false") << ", \"policy\": \""
+                    << (base_hdr ? "base-hdr" : "full") << "\", \"reason\": \""
                     << metadata_reason << "\"}\n";
             }
             out << "}\n";
@@ -3053,7 +3235,8 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
                   << ",\"kind\":\"" << kind << "\""
                   << ",\"backend\":\"" << backend_name
                   << "\",\"decode\":\"" << decode_name
-                  << "\",\"mean\":" << std::fixed << std::setprecision(6) << mean
+                  << "\",\"hdr_base\":" << ((base_hdr && !image) ? "true" : "false")
+                  << ",\"mean\":" << std::fixed << std::setprecision(6) << mean
                   << ",\"min\":" << mn << ",\"max\":" << mx << ",\"harmonic_mean\":" << hm;
         if (image) {
             std::cout << ",\"metadata_score\":" << image_hdr_summary.score
@@ -3298,6 +3481,13 @@ static int wmain_impl(int argc, wchar_t **argv)
             const ImageHdrMetadata hdr = probe_image_hdr_metadata(ffprobe, input);
             std::cout << ",\"hdr_metadata\":";
             write_image_hdr_raw_json(std::cout, hdr);
+        } else {
+            const DoviProbe dv = probe_dovi_profile(ffprobe, input);
+            std::cout << ",\"dovi\":{\"present\":" << (dv.present ? "true" : "false")
+                      << ",\"profile\":" << dv.profile
+                      << ",\"level\":" << dv.level
+                      << ",\"bl_present\":" << (dv.bl ? "true" : "false")
+                      << ",\"el_present\":" << (dv.el ? "true" : "false") << "}";
         }
         std::cout << "}" << std::endl;
         return 0;
@@ -3388,6 +3578,7 @@ static int wmain_impl(int argc, wchar_t **argv)
         else if (a == L"--ffprobe") opt.ffprobe = need_value(i, argc, argv);
         else if (a == L"--raw") opt.raw = true;
         else if (a == L"--image") opt.image = true;
+        else if (a == L"--keep-dynamic-hdr") opt.keep_dynamic_hdr = true;
         else if (a == L"--width") opt.width = std::stoi(need_value(i, argc, argv));
         else if (a == L"--height") opt.height = std::stoi(need_value(i, argc, argv));
         else if (a == L"--bitdepth") opt.bitdepth = std::stoi(need_value(i, argc, argv));
