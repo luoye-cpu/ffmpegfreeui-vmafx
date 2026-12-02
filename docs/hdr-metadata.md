@@ -91,6 +91,10 @@ pipe 路径（CPU、SYCL、HIP、CUDA 回退）输出：
 
 这是因为 pipe 路径只把原始 YUV 通过 stdout 传给评分器，FFmpeg 解码后的 `AVFrame` side data 在进程边界丢失。后续若需要 Intel/AMD 的元数据报告，应增加独立的 `ffprobe -show_frames` 元数据探测，而不是把整帧下载到主机。
 
+## 图片模式
+
+静态图片走 rawvideo 管道，同样没有 `AVFrame` side data。评分器在图片模式下单独执行 `ffprobe -show_frames -show_streams -show_entries ...side_data_list`，并扫描 AVIF/HEIC/JXL 的 `mdcv` / `clli` / `dvcC` / `dvvC` box 与 PNG 的 `mDCv` / `cLLi` chunk；输出与视频零拷贝路径兼容的 `metadata` 报告，并附加 `reference` / `distorted` 两侧原始 mastering/CLL 明细。图片没有动态 HDR10+ 帧序列，`hdr10plus_frames` 只表示容器/解码器是否暴露了该 side data。细节见 [`images.md`](images.md)。
+
 ## 为什么不做“元数据感知色调映射”
 
 真正让 VMAF 反映播放端观感，需要在进入模型前按 ref/dist 各自的元数据把两者渲染到同一目标显示（例如 1000-nit BT.2020 PQ），再做 VMAF。这需要完整的 Dolby Vision DM（L1/L2/L8 等）和 HDR10+ tone mapping 实现，且会改变“编码保真度”的语义；当前没有可靠的跨厂商实现，贸然近似会把调色差异误判成编码差异。
@@ -105,5 +109,5 @@ pipe 路径（CPU、SYCL、HIP、CUDA 回退）输出：
 
 - Dolby Vision L8、L9/L10 原色、L11 等扩展块尚未进入评分；L1/L2/L5/L6 已覆盖。
 - HDR10+ 只取第一个 processing window；多窗口元数据尚未逐窗口比较。
-- 元数据解析只在 CUDA 零拷贝路径可用；pipe 路径明确返回 `available=false`。
+- 元数据解析在 CUDA 零拷贝路径和图片模式可用；pipe 视频路径明确返回 `available=false`。
 - `metadata_score` 默认不影响 VMAF；没有隐式惩罚。

@@ -73,7 +73,7 @@ extern "C" {
 
 namespace fs = std::filesystem;
 
-static const char *kVersion = "0.2.1";
+static const char *kVersion = "0.2.2";
 
 #if defined(VMAFX_ENABLE_SYCL)
 static const char *kGpuBackend = "sycl";
@@ -423,6 +423,395 @@ static VideoInfo probe_video(const std::wstring &ffprobe, const std::wstring &pa
 }
 
 // ---------------------------------------------------------------------------
+// Still-image HDR metadata
+//
+// A still image has no frame side data once it is turned into a rawvideo pipe.
+// ffprobe can still show the static HDR side data that the demuxer/decoder
+// attached (mastering display, content light, DoVi configuration), and AVIF,
+// HEIC and PNG commonly carry the same values in mDCv/cLLi chunks or boxes.
+// This report is informational: HDR-VMAF scores PQ pixels, not metadata.
+// ---------------------------------------------------------------------------
+
+struct ImageHdrMetadata {
+    bool available = false;
+    std::string error;
+    bool has_mastering = false;
+    bool has_mastering_primaries = false;
+    bool has_mastering_luminance = false;
+    double primaries[8] = {};
+    double min_luminance = 0.0;
+    double max_luminance = 0.0;
+    bool has_cll = false;
+    unsigned max_cll = 0;
+    unsigned max_fall = 0;
+    bool has_dovi = false;
+    int dovi_profile = 0;
+    int dovi_level = 0;
+    bool dovi_bl = false;
+    bool dovi_el = false;
+    bool has_hdr10plus = false;
+    double hdr10_target_max = 0.0;
+
+    bool any() const
+    {
+        return has_mastering || has_cll || has_dovi || has_hdr10plus;
+    }
+};
+
+static std::string trim_ascii(std::string s)
+{
+    size_t first = 0;
+    while (first < s.size() && (s[first] == ' ' || s[first] == '\t')) ++first;
+    size_t last = s.size();
+    while (last > first && (s[last - 1] == ' ' || s[last - 1] == '\t' || s[last - 1] == '\r'))
+        --last;
+    return s.substr(first, last - first);
+}
+
+static std::string unquote_ffprobe_value(std::string s)
+{
+    s = trim_ascii(std::move(s));
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"')
+        return s.substr(1, s.size() - 2);
+    return s;
+}
+
+static bool parse_ffprobe_number(const std::string &text, double &out)
+{
+    const std::string s = unquote_ffprobe_value(text);
+    const auto slash = s.find('/');
+    try {
+        if (slash == std::string::npos) {
+            out = std::stod(s);
+        } else {
+            const double a = std::stod(s.substr(0, slash));
+            const double b = std::stod(s.substr(slash + 1));
+            if (b == 0.0) return false;
+            out = a / b;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+static bool parse_ffprobe_uint(const std::string &text, unsigned &out)
+{
+    const std::string s = unquote_ffprobe_value(text);
+    try {
+        out = (unsigned)std::stoul(s);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+static void parse_ffprobe_side_data_flat(const std::string &flat, ImageHdrMetadata &m)
+{
+    std::istringstream in(flat);
+    std::string line;
+    std::string current_type;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = line.substr(0, eq);
+        if (key.find(".side_data.") == std::string::npos) continue;
+        const std::string leaf = key.substr(key.rfind('.') + 1);
+        const std::string value = line.substr(eq + 1);
+        if (leaf == "side_data_type") {
+            current_type = unquote_ffprobe_value(value);
+            const std::string type = ascii_lower(current_type);
+            if (type.find("mastering display metadata") != std::string::npos)
+                m.has_mastering = true;
+            else if (type.find("content light level metadata") != std::string::npos)
+                m.has_cll = true;
+            else if (type.find("dovi") != std::string::npos ||
+                     type.find("dolby vision") != std::string::npos)
+                m.has_dovi = true;
+            else if (type.find("hdr10+") != std::string::npos ||
+                     type.find("smpte2094-40") != std::string::npos)
+                m.has_hdr10plus = true;
+            continue;
+        }
+        const std::string type = ascii_lower(current_type);
+        if (type.find("mastering display metadata") != std::string::npos) {
+            double v = 0.0;
+            if (leaf == "red_x") m.primaries[0] = parse_ffprobe_number(value, v) ? v : 0.0;
+            else if (leaf == "red_y") m.primaries[1] = parse_ffprobe_number(value, v) ? v : 0.0;
+            else if (leaf == "green_x") m.primaries[2] = parse_ffprobe_number(value, v) ? v : 0.0;
+            else if (leaf == "green_y") m.primaries[3] = parse_ffprobe_number(value, v) ? v : 0.0;
+            else if (leaf == "blue_x") m.primaries[4] = parse_ffprobe_number(value, v) ? v : 0.0;
+            else if (leaf == "blue_y") m.primaries[5] = parse_ffprobe_number(value, v) ? v : 0.0;
+            else if (leaf == "white_point_x") m.primaries[6] = parse_ffprobe_number(value, v) ? v : 0.0;
+            else if (leaf == "white_point_y") m.primaries[7] = parse_ffprobe_number(value, v) ? v : 0.0;
+            else if (leaf == "min_luminance") {
+                if (parse_ffprobe_number(value, v)) { m.min_luminance = v; m.has_mastering_luminance = true; }
+            } else if (leaf == "max_luminance") {
+                if (parse_ffprobe_number(value, v)) { m.max_luminance = v; m.has_mastering_luminance = true; }
+            }
+            if (leaf == "red_x" || leaf == "red_y" || leaf == "green_x" || leaf == "green_y" ||
+                leaf == "blue_x" || leaf == "blue_y" || leaf == "white_point_x" || leaf == "white_point_y")
+                m.has_mastering_primaries = true;
+        } else if (type.find("content light level metadata") != std::string::npos) {
+            unsigned v = 0;
+            if (leaf == "max_content" && parse_ffprobe_uint(value, v)) m.max_cll = v;
+            else if (leaf == "max_average" && parse_ffprobe_uint(value, v)) m.max_fall = v;
+        } else if (type.find("dovi") != std::string::npos ||
+                   type.find("dolby vision") != std::string::npos) {
+            unsigned v = 0;
+            if (leaf == "dv_profile" && parse_ffprobe_uint(value, v)) m.dovi_profile = (int)v;
+            else if (leaf == "dv_level" && parse_ffprobe_uint(value, v)) m.dovi_level = (int)v;
+            else if (leaf == "bl_present_flag" && parse_ffprobe_uint(value, v)) m.dovi_bl = v != 0;
+            else if (leaf == "el_present_flag" && parse_ffprobe_uint(value, v)) m.dovi_el = v != 0;
+        } else if (type.find("hdr10+") != std::string::npos ||
+                   type.find("smpte2094-40") != std::string::npos) {
+            double v = 0.0;
+            if (leaf == "targeted_system_display_maximum_luminance" &&
+                parse_ffprobe_number(value, v))
+                m.hdr10_target_max = v;
+        }
+    }
+}
+
+static uint32_t read_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static uint16_t read_be16(const uint8_t *p)
+{
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static void parse_mdcv_payload(const uint8_t *p, size_t n, ImageHdrMetadata &m)
+{
+    if (n < 24) return;
+    for (int i = 0; i < 8; ++i) m.primaries[i] = read_be16(p + i * 2) / 50000.0;
+    m.max_luminance = read_be32(p + 16) / 10000.0;
+    m.min_luminance = read_be32(p + 20) / 10000.0;
+    m.has_mastering = true;
+    m.has_mastering_primaries = true;
+    m.has_mastering_luminance = true;
+}
+
+static void parse_clli_payload(const uint8_t *p, size_t n, ImageHdrMetadata &m)
+{
+    if (n < 4) return;
+    m.max_cll = read_be16(p);
+    m.max_fall = read_be16(p + 2);
+    m.has_cll = true;
+}
+
+static void parse_dovi_config_payload(const uint8_t *p, size_t n, ImageHdrMetadata &m)
+{
+    if (n < 4) return;
+    m.has_dovi = true;
+    m.dovi_profile = p[2] >> 1;
+    m.dovi_level = (int)(((p[2] & 1) << 5) | (p[3] >> 3));
+    m.dovi_bl = (p[3] & 1) != 0;
+    m.dovi_el = (p[3] & 2) != 0;
+}
+
+static bool read_binary_file(const std::wstring &path, std::vector<uint8_t> &data, std::string &error)
+{
+    std::ifstream in(fs::path(path), std::ios::binary);
+    if (!in) {
+        error = "cannot open image for container HDR metadata";
+        return false;
+    }
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    if (size <= 0) {
+        error = "empty image";
+        return false;
+    }
+    in.seekg(0, std::ios::beg);
+    data.resize((size_t)size);
+    in.read((char *)data.data(), size);
+    if (in.gcount() != size) {
+        error = "short read while scanning image metadata";
+        return false;
+    }
+    return true;
+}
+
+static void scan_png_hdr_chunks(const std::vector<uint8_t> &data, ImageHdrMetadata &m)
+{
+    static const uint8_t signature[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+    if (data.size() < sizeof(signature) ||
+        std::memcmp(data.data(), signature, sizeof(signature)) != 0)
+        return;
+    size_t pos = sizeof(signature);
+    while (pos + 12 <= data.size()) {
+        const uint32_t length = read_be32(data.data() + pos);
+        if (length > data.size() - pos - 12) break;
+        const char *type = (const char *)data.data() + pos + 4;
+        const uint8_t *payload = data.data() + pos + 8;
+        if (std::memcmp(type, "mDCv", 4) == 0 || std::memcmp(type, "mdcv", 4) == 0)
+            parse_mdcv_payload(payload, length, m);
+        else if (std::memcmp(type, "cLLi", 4) == 0 || std::memcmp(type, "clli", 4) == 0)
+            parse_clli_payload(payload, length, m);
+        pos += 12 + (size_t)length;
+    }
+}
+
+static void scan_isobmff_hdr_boxes(const std::vector<uint8_t> &data, ImageHdrMetadata &m)
+{
+    for (size_t pos = 4; pos + 4 <= data.size(); ++pos) {
+        const uint32_t box_size = read_be32(data.data() + pos - 4);
+        if (box_size < 8 || box_size > data.size() - (pos - 4)) continue;
+        const uint8_t *payload = data.data() + pos + 4;
+        const size_t payload_size = (size_t)box_size - 8;
+        if (std::memcmp(data.data() + pos, "mdcv", 4) == 0 ||
+            std::memcmp(data.data() + pos, "mDCv", 4) == 0)
+            parse_mdcv_payload(payload, payload_size, m);
+        else if (std::memcmp(data.data() + pos, "clli", 4) == 0 ||
+                 std::memcmp(data.data() + pos, "cLLi", 4) == 0)
+            parse_clli_payload(payload, payload_size, m);
+        else if (std::memcmp(data.data() + pos, "dvcC", 4) == 0 ||
+                 std::memcmp(data.data() + pos, "dvvC", 4) == 0)
+            parse_dovi_config_payload(payload, payload_size, m);
+    }
+}
+
+static ImageHdrMetadata probe_image_hdr_metadata(const std::wstring &ffprobe,
+                                                 const std::wstring &path)
+{
+    ImageHdrMetadata m;
+    const std::wstring cmd = quote_arg(ffprobe) +
+        L" -v error -select_streams v:0 -show_frames -show_streams"
+        L" -show_entries stream=side_data_list:frame=side_data_list -of flat " +
+        quote_arg(path);
+    DWORD code = 0;
+    try {
+        parse_ffprobe_side_data_flat(run_capture(cmd, code), m);
+        m.available = true;
+    } catch (const std::exception &e) {
+        m.error = e.what();
+    }
+
+    std::vector<uint8_t> data;
+    std::string scan_error;
+    if (read_binary_file(path, data, scan_error)) {
+        scan_png_hdr_chunks(data, m);
+        scan_isobmff_hdr_boxes(data, m);
+        if (m.any()) m.available = true;
+    } else if (m.error.empty()) {
+        m.error = scan_error;
+    }
+    return m;
+}
+
+struct ImageHdrSummary {
+    bool available = false;
+    bool any = false;
+    bool presence_mismatch = false;
+    double error = 0.0;
+    double score = 100.0;
+    double static_error = 0.0;
+    double dovi_error = 0.0;
+    double hdr10plus_error = 0.0;
+    bool has_static = false;
+    bool has_dovi = false;
+    bool has_hdr10plus = false;
+
+    unsigned frames_with_metadata() const { return any ? 1u : 0u; }
+    unsigned dovi_frames() const { return (any && (has_dovi)) ? 1u : 0u; }
+    unsigned hdr10plus_frames() const { return (any && has_hdr10plus) ? 1u : 0u; }
+};
+
+static double image_hdr_pq_nits(double nits)
+{
+    if (!(nits > 0.0)) return 0.0;
+    const double y = std::pow(std::min(nits, 10000.0) / 10000.0, 0.1593017578125);
+    return std::pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+
+static double image_hdr_abs(double a, double b) { return std::abs(a - b); }
+
+static double image_mastering_error(const ImageHdrMetadata &a, const ImageHdrMetadata &b)
+{
+    if (!a.has_mastering && !b.has_mastering) return 0.0;
+    if (a.has_mastering != b.has_mastering) return 1.0;
+    double sum = 0.0;
+    int n = 0;
+    if (a.has_mastering_luminance && b.has_mastering_luminance) {
+        sum += image_hdr_abs(image_hdr_pq_nits(a.max_luminance), image_hdr_pq_nits(b.max_luminance));
+        sum += image_hdr_abs(image_hdr_pq_nits(a.min_luminance), image_hdr_pq_nits(b.min_luminance));
+        n += 2;
+    } else if (a.has_mastering_luminance != b.has_mastering_luminance) {
+        sum += 1.0;
+        ++n;
+    }
+    if (a.has_mastering_primaries && b.has_mastering_primaries) {
+        double pd = 0.0;
+        for (int i = 0; i < 8; ++i) pd = std::max(pd, image_hdr_abs(a.primaries[i], b.primaries[i]));
+        sum += std::min(pd / 0.2, 1.0);
+        ++n;
+    } else if (a.has_mastering_primaries != b.has_mastering_primaries) {
+        sum += 1.0;
+        ++n;
+    }
+    return n ? sum / n : 1.0;
+}
+
+static double image_cll_error(const ImageHdrMetadata &a, const ImageHdrMetadata &b)
+{
+    if (!a.has_cll && !b.has_cll) return 0.0;
+    if (a.has_cll != b.has_cll) return 1.0;
+    const double d = std::max(image_hdr_abs(a.max_cll, b.max_cll) / 1000.0,
+                              image_hdr_abs(a.max_fall, b.max_fall) / 1000.0);
+    return std::min(d, 1.0);
+}
+
+static ImageHdrSummary summarize_image_hdr(const ImageHdrMetadata &ref,
+                                           const ImageHdrMetadata &dist)
+{
+    ImageHdrSummary s;
+    s.available = ref.available || dist.available;
+    s.any = ref.any() || dist.any();
+    s.presence_mismatch =
+        (ref.has_mastering != dist.has_mastering) || (ref.has_cll != dist.has_cll) ||
+        (ref.has_dovi != dist.has_dovi) || (ref.has_hdr10plus != dist.has_hdr10plus);
+    s.has_static = ref.has_mastering || ref.has_cll || dist.has_mastering || dist.has_cll;
+    s.has_dovi = ref.has_dovi || dist.has_dovi;
+    s.has_hdr10plus = ref.has_hdr10plus || dist.has_hdr10plus;
+
+    double sum = 0.0;
+    int n = 0;
+    if (s.has_static) {
+        s.static_error = std::max(image_mastering_error(ref, dist), image_cll_error(ref, dist));
+        sum += s.static_error;
+        ++n;
+    }
+    if (s.has_dovi) {
+        if (ref.has_dovi != dist.has_dovi) s.dovi_error = 1.0;
+        else {
+            s.dovi_error = 0.0;
+            if (ref.dovi_profile != dist.dovi_profile) s.dovi_error += 0.6;
+            if (ref.dovi_level != dist.dovi_level) s.dovi_error += 0.2;
+            if (ref.dovi_bl != dist.dovi_bl) s.dovi_error += 0.1;
+            if (ref.dovi_el != dist.dovi_el) s.dovi_error += 0.1;
+            s.dovi_error = std::min(s.dovi_error, 1.0);
+        }
+        sum += s.dovi_error;
+        ++n;
+    }
+    if (s.has_hdr10plus) {
+        if (ref.has_hdr10plus != dist.has_hdr10plus) s.hdr10plus_error = 1.0;
+        else if (ref.hdr10_target_max > 0.0 && dist.hdr10_target_max > 0.0)
+            s.hdr10plus_error = std::min(
+                image_hdr_abs(ref.hdr10_target_max, dist.hdr10_target_max) / 1000.0, 1.0);
+        sum += s.hdr10plus_error;
+        ++n;
+    }
+    s.error = n ? sum / n : 0.0;
+    s.score = 100.0 * (1.0 - std::min(std::max(s.error, 0.0), 1.0));
+    return s;
+}
+
+// ---------------------------------------------------------------------------
 // Frame sources
 // ---------------------------------------------------------------------------
 
@@ -655,6 +1044,78 @@ static std::string json_escape(const std::string &s)
         }
     }
     return o;
+}
+
+static void write_image_hdr_raw_json(std::ostream &out, const ImageHdrMetadata &m)
+{
+    out << "{\"available\": " << (m.available ? "true" : "false");
+    if (!m.available) {
+        if (!m.error.empty())
+            out << ", \"error\": \"" << json_escape(m.error) << "\"";
+        out << "}";
+        return;
+    }
+    out << ", \"has_mastering_display\": " << (m.has_mastering ? "true" : "false")
+        << ", \"has_content_light\": " << (m.has_cll ? "true" : "false")
+        << ", \"has_dovi\": " << (m.has_dovi ? "true" : "false")
+        << ", \"has_hdr10plus\": " << (m.has_hdr10plus ? "true" : "false")
+        << ", \"mastering_display\": {\"present\": " << (m.has_mastering ? "true" : "false")
+        << ", \"has_primaries\": " << (m.has_mastering_primaries ? "true" : "false")
+        << ", \"has_luminance\": " << (m.has_mastering_luminance ? "true" : "false")
+        << ", \"primaries\": {\"red\": [" << m.primaries[0] << ", " << m.primaries[1]
+        << "], \"green\": [" << m.primaries[2] << ", " << m.primaries[3]
+        << "], \"blue\": [" << m.primaries[4] << ", " << m.primaries[5]
+        << "], \"white\": [" << m.primaries[6] << ", " << m.primaries[7] << "]}"
+        << ", \"min_luminance_nits\": " << m.min_luminance
+        << ", \"max_luminance_nits\": " << m.max_luminance << "}"
+        << ", \"content_light\": {\"present\": " << (m.has_cll ? "true" : "false")
+        << ", \"max_cll\": " << m.max_cll
+        << ", \"max_fall\": " << m.max_fall << "}"
+        << ", \"dovi\": {\"present\": " << (m.has_dovi ? "true" : "false")
+        << ", \"profile\": " << m.dovi_profile
+        << ", \"level\": " << m.dovi_level
+        << ", \"bl_present\": " << (m.dovi_bl ? "true" : "false")
+        << ", \"el_present\": " << (m.dovi_el ? "true" : "false") << "}"
+        << ", \"hdr10plus\": {\"present\": " << (m.has_hdr10plus ? "true" : "false")
+        << ", \"targeted_system_display_maximum_luminance\": " << m.hdr10_target_max << "}"
+        << "}";
+}
+
+static void write_image_metadata_json(std::ostream &out, const ImageHdrMetadata &ref,
+                                      const ImageHdrMetadata &dist)
+{
+    const ImageHdrSummary s = summarize_image_hdr(ref, dist);
+    out << "  \"metadata\": {\n";
+    out << "    \"available\": " << (s.available ? "true" : "false") << ",\n";
+    out << "    \"source\": \"ffprobe side_data_list + container mDCv/cLLi\",\n";
+    out << "    \"frames\": 1,\n";
+    out << "    \"frames_with_metadata\": " << s.frames_with_metadata() << ",\n";
+    out << "    \"coverage\": " << (s.any ? "1.0" : "0.0") << ",\n";
+    out << "    \"mean_score\": " << std::fixed << std::setprecision(6) << s.score << ",\n";
+    out << "    \"min_score\": " << s.score << ",\n";
+    out << "    \"max_score\": " << s.score << ",\n";
+    out << "    \"mean_error\": " << s.error << ",\n";
+    out << "    \"presence_mismatch_frames\": " << (s.presence_mismatch ? 1 : 0) << ",\n";
+    out << "    \"dovi_frames\": " << s.dovi_frames() << ",\n";
+    out << "    \"hdr10plus_frames\": " << s.hdr10plus_frames() << ",\n";
+    out << "    \"mastering_display_frames\": "
+        << ((ref.has_mastering || dist.has_mastering) ? 1 : 0) << ",\n";
+    out << "    \"content_light_frames\": " << ((ref.has_cll || dist.has_cll) ? 1 : 0) << ",\n";
+    out << "    \"components\": {\n";
+    out << "      \"static\": {\"frames\": " << (s.has_static ? 1 : 0)
+        << ", \"mean_error\": " << s.static_error << "},\n";
+    out << "      \"dovi\": {\"frames\": " << s.dovi_frames()
+        << ", \"mean_error\": " << s.dovi_error << "},\n";
+    out << "      \"hdr10plus\": {\"frames\": " << s.hdr10plus_frames()
+        << ", \"mean_error\": " << s.hdr10plus_error << "}\n";
+    out << "    },\n";
+    out << "    \"reference\": ";
+    write_image_hdr_raw_json(out, ref);
+    out << ",\n";
+    out << "    \"distorted\": ";
+    write_image_hdr_raw_json(out, dist);
+    out << "\n";
+    out << "  }\n";
 }
 
 // ---------------------------------------------------------------------------
@@ -2232,6 +2693,14 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
         if (!ref_info.is_image && !dist_info.is_image && !ref_info.is_rgb && !dist_info.is_rgb)
             throw std::runtime_error("--image was given but ffprobe found no still-image input");
     }
+
+    ImageHdrMetadata ref_hdr_metadata, dist_hdr_metadata;
+    ImageHdrSummary image_hdr_summary;
+    if (image) {
+        ref_hdr_metadata = probe_image_hdr_metadata(ffprobe, opt.ref);
+        dist_hdr_metadata = probe_image_hdr_metadata(ffprobe, opt.dist);
+        image_hdr_summary = summarize_image_hdr(ref_hdr_metadata, dist_hdr_metadata);
+    }
     const std::string source_ref_trc =
         opt.color_trc_ref.empty() ? ref_info.color_transfer : opt.color_trc_ref;
     const std::string source_dist_trc =
@@ -2545,8 +3014,7 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
 #endif
         const char *kind = image ? "image" : "video";
         const char *metadata_reason =
-            image ? "still-image pipe carries no frame side data; HDR metadata is not reported for images"
-                  : "pipe decoding carries no frame side data; use CUDA zero-copy for the HDR metadata report";
+            "pipe decoding carries no frame side data; use CUDA zero-copy for the HDR metadata report";
         if (!opt.json.empty()) {
             std::ofstream out(fs::path(opt.json), std::ios::binary);
             if (!out) throw std::runtime_error("cannot open JSON output");
@@ -2572,8 +3040,12 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
             out << "\"max\": " << mx << ", ";
             out << "\"mean\": " << mean << ", ";
             out << "\"harmonic_mean\": " << hm << "}},\n";
-            out << "  \"metadata\": {\"available\": false, \"reason\": \""
-                << metadata_reason << "\"}\n";
+            if (image) {
+                write_image_metadata_json(out, ref_hdr_metadata, dist_hdr_metadata);
+            } else {
+                out << "  \"metadata\": {\"available\": false, \"reason\": \""
+                    << metadata_reason << "\"}\n";
+            }
             out << "}\n";
         }
 
@@ -2582,8 +3054,12 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
                   << ",\"backend\":\"" << backend_name
                   << "\",\"decode\":\"" << decode_name
                   << "\",\"mean\":" << std::fixed << std::setprecision(6) << mean
-                  << ",\"min\":" << mn << ",\"max\":" << mx << ",\"harmonic_mean\":" << hm
-                  << ",\"json\":\"" << json_escape(to_utf8(opt.json)) << "\"}" << std::endl;
+                  << ",\"min\":" << mn << ",\"max\":" << mx << ",\"harmonic_mean\":" << hm;
+        if (image) {
+            std::cout << ",\"metadata_score\":" << image_hdr_summary.score
+                      << ",\"metadata_available\":" << (image_hdr_summary.available ? "true" : "false");
+        }
+        std::cout << ",\"json\":\"" << json_escape(to_utf8(opt.json)) << "\"}" << std::endl;
 
         ref_src->close();
         dist_src->close();
@@ -2817,7 +3293,13 @@ static int wmain_impl(int argc, wchar_t **argv)
                   << ",\"color_primaries\":\"" << json_escape(vi.color_primaries) << "\""
                   << ",\"color_transfer\":\"" << json_escape(vi.color_transfer) << "\""
                   << ",\"color_space\":\"" << json_escape(vi.color_space) << "\""
-                  << ",\"nb_frames\":" << vi.nb_frames << "}" << std::endl;
+                  << ",\"nb_frames\":" << vi.nb_frames;
+        if (vi.is_image) {
+            const ImageHdrMetadata hdr = probe_image_hdr_metadata(ffprobe, input);
+            std::cout << ",\"hdr_metadata\":";
+            write_image_hdr_raw_json(std::cout, hdr);
+        }
+        std::cout << "}" << std::endl;
         return 0;
     }
     if (mode == L"gpu-info" || mode == L"cuda-info") {

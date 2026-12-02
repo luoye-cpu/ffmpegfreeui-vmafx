@@ -54,6 +54,16 @@ JPEG XL 的 XYB 是编码端的内部颜色变换，不是解码后的传输像�
 
 传统 JPEG 不使用 XYB；`.jpg` 走 BT.601/全范围 JPEG 解码路径，然后转到 limited BT.709。
 
+## HDR 元数据报告
+
+图片转成 rawvideo 管道后不再携带 frame side data，因此评分器单独探测元数据，不把它混入 VMAF 像素分数：
+
+- 先用 `ffprobe -show_frames -show_streams -show_entries ...side_data_list` 读取 demuxer/decoder 暴露的 mastering display、content light level、DoVi 配置和 HDR10+ side data。
+- 再扫描 AVIF/HEIC/JXL 等 ISOBMFF 容器的 `mdcv` / `clli` / `dvcC` / `dvvC` box，以及 PNG 的 `mDCv` / `cLLi` chunk；即使 FFmpeg 没有把静态 HDR 元数据暴露成 side data，也能报告容器里实际写入的值。
+- JSON 的 `metadata` 复用视频零拷贝报告的核心字段：`available`、`frames_with_metadata`、`coverage`、`mean_score`、`mean_error`、`presence_mismatch_frames`、`mastering_display_frames`、`content_light_frames`、`dovi_frames`、`hdr10plus_frames` 和 `components`，并附加 `reference` / `distorted` 两侧的原始 mastering/CLL 明细。
+- `metadata.available=true` 表示探测完成；`frames_with_metadata=0` 表示图片没有带静态 HDR 元数据，不是“未报告”。`metadata_score` 默认不改变 VMAF。
+- PNG 的 `mDCv` / `cLLi` 和 AVIF 的 `mdcv` / `clli` 只在文件实际包含这些字段时才有值；仅有 PQ transfer 标签的 AVIF 不会被当成带 mastering display 的图片。
+
 ## 尺寸与单帧语义
 
 - 图片按一帧评分；`frames=1`，`kind=image`，`decode=image`。
