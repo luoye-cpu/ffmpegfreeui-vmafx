@@ -1073,6 +1073,13 @@ Public Class VmafxQualityForm
                 Return False
             End If
         Next
+        Dim referenceIsImage = 是图片文件(MTB_原视频文件路径.Text.Trim())
+        For Each item In UltraDetailListView1.Items
+            If 是图片文件(获取项数据(item).文件路径) <> referenceIsImage Then
+                ExFloatingTip(UltraDetailListView1, "图片只能和图片对比，不能和视频混评", 2600)
+                Return False
+            End If
+        Next
         If Not 验证时间文本(MTB_评测时长.Text, "评测长度", MTB_评测时长) Then Return False
         If Not 验证时间文本(MTB_从头开始.Text, "开始时间", MTB_从头开始) Then Return False
         Return True
@@ -1905,6 +1912,7 @@ Public Class VmafxQualityForm
     End Function
 
     Private Function 构建指标命令(reference As String, distorted As String, metric As 指标类型, startTime As String, duration As String, tempPath As String, referenceInfo As 视频流信息, distortedInfo As 视频流信息, 优先硬解 As Boolean) As String
+        Dim imageMode = 是图片文件(reference) OrElse 是图片文件(distorted)
         Dim distortedFrameRate = 获取FFMetrics帧率参数(distortedInfo)
         Dim referenceFrameRate = 获取FFMetrics帧率参数(referenceInfo)
         Dim durationFrameRate = If(String.IsNullOrWhiteSpace(distortedFrameRate), referenceFrameRate, distortedFrameRate)
@@ -1918,9 +1926,10 @@ Public Class VmafxQualityForm
         追加FFMetrics输入参数(arg, reference, referenceFrameRate, seekTime, 优先硬解)
 
         Dim frameLimit = 获取FFMetrics帧数限制(duration, durationFrameRate)
-        If frameLimit > 0 Then arg.Append("-frames:v ").Append(frameLimit.ToString(CultureInfo.InvariantCulture)).Append(" "c)
-        If frameLimit <= 0 AndAlso (是图片文件(reference) OrElse 是图片文件(distorted)) Then
+        If imageMode Then
             arg.Append("-frames:v 1 ")
+        ElseIf frameLimit > 0 Then
+            arg.Append("-frames:v ").Append(frameLimit.ToString(CultureInfo.InvariantCulture)).Append(" "c)
         End If
 
         Dim filter As String
@@ -1947,7 +1956,7 @@ Public Class VmafxQualityForm
             scaleReference = 构建像素格式滤镜(finalPixelFormat)
         End If
         ' 在原始相对 PTS 上裁掉关键帧预滚，首帧可以恰好等于所选时间。
-        Dim trim = If(startPts > 0, $"trim=start_pts={startPts.ToString(CultureInfo.InvariantCulture)},", "")
+        Dim trim = If(Not imageMode AndAlso startPts > 0, $"trim=start_pts={startPts.ToString(CultureInfo.InvariantCulture)},", "")
         Dim dist = $"[0:v]settb=AVTB,{trim}setpts=PTS-STARTPTS{scaleDistorted}[dist];"
         Dim ref = $"[1:v]settb=AVTB,{trim}setpts=PTS-STARTPTS{scaleReference}[ref];"
         Select Case metric
@@ -1977,10 +1986,12 @@ Public Class VmafxQualityForm
 
     Private Shared Sub 追加FFMetrics输入参数(arg As StringBuilder, file As String, inputFrameRate As String, seekTime As String, 优先硬解 As Boolean)
         arg.Append(If(优先硬解, "-hwaccel auto ", "-hwaccel none "))
-        If seekTime <> "" Then
-            arg.Append("-ss ").Append(seekTime).Append(" -noaccurate_seek ")
-        ElseIf Not 是图片文件(file) AndAlso Not String.IsNullOrWhiteSpace(inputFrameRate) Then
-            arg.Append("-r ").Append(引用参数(inputFrameRate.Trim())).Append(" "c)
+        If Not 是图片文件(file) Then
+            If seekTime <> "" Then
+                arg.Append("-ss ").Append(seekTime).Append(" -noaccurate_seek ")
+            ElseIf Not String.IsNullOrWhiteSpace(inputFrameRate) Then
+                arg.Append("-r ").Append(引用参数(inputFrameRate.Trim())).Append(" "c)
+            End If
         End If
         arg.Append("-i ").Append(引用参数(file)).Append(" "c)
     End Sub
