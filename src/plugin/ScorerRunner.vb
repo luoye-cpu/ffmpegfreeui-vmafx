@@ -156,6 +156,7 @@ Public Class VmafxResult
     Public Property Min As Double
     Public Property Max As Double
     Public Property HarmonicMean As Double
+    Public Property MetadataScore As Double = Double.NaN
     Public Property FrameCount As Integer
     Public Property Frames As New List(Of FrameScore)
 End Class
@@ -374,21 +375,21 @@ Public Class ScorerRun
     End Function
 
     ''' <summary>
-    ''' 实际执行 VMAF 评分时优先使用传统 CUDA 评分器；零拷贝评分器只在没有传统构建时兜底。
-    ''' 传统构建对模型覆盖更完整，零拷贝仍保留给显式需要 GPU 解码的运行时。
+    ''' 实际执行 VMAF 评分时优先使用零拷贝 CUDA 评分器；它同时支持 HDR/SDR，
+    ''' 不支持的输入会在进程内回退 pipe。传统 CUDA 构建只在零拷贝不可用时兜底。
     ''' </summary>
     Public Shared Function ScoringScorerPathFor(backend As String) As String
         If String.Equals(If(backend, "").Trim(), BackendCuda, StringComparison.OrdinalIgnoreCase) Then
+            If ZeroCopyScorerReady() Then Return ZeroCopyScorerPath
             If File.Exists(LegacyCudaScorerPath) Then Return LegacyCudaScorerPath
-            If File.Exists(ZeroCopyScorerPath) Then Return ZeroCopyScorerPath
         End If
         Return ScorerPathFor(backend)
     End Function
 
     Public Shared Function DeviceProbeScorerPath(backend As String) As String
-        If String.Equals(If(backend, "").Trim(), BackendCuda, StringComparison.OrdinalIgnoreCase) AndAlso
-           File.Exists(LegacyCudaScorerPath) Then
-            Return LegacyCudaScorerPath
+        If String.Equals(If(backend, "").Trim(), BackendCuda, StringComparison.OrdinalIgnoreCase) Then
+            If ZeroCopyScorerReady() Then Return ZeroCopyScorerPath
+            If File.Exists(LegacyCudaScorerPath) Then Return LegacyCudaScorerPath
         End If
         Return ScorerPathFor(backend)
     End Function
@@ -1171,6 +1172,9 @@ Public Class ScorerRun
                 result.HarmonicMean = GetDouble(pooledVmaf, "harmonic_mean", 0)
             End If
             Dim frames As JsonElement
+            If root.TryGetProperty("metadata", frames) AndAlso frames.ValueKind = JsonValueKind.Object Then
+                result.MetadataScore = GetDouble(frames, "mean_score", Double.NaN)
+            End If
             If root.TryGetProperty("frames", frames) AndAlso frames.ValueKind = JsonValueKind.Array Then
                 For Each f In frames.EnumerateArray()
                     Dim metrics As JsonElement

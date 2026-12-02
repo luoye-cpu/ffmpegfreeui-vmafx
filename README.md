@@ -38,7 +38,7 @@
 3. 模型下拉框来自 VMAFx 运行时 `models` 目录，不再扫描宿主 FFmpeg 的模型字符串，也不再生成 3FUI 的“· CUDA”重复模型项。GPU 由顶部后端选择统一控制。
 4. AUTO 的选型逻辑沿用 3FUI：按参考片分辨率判断 4K、按帧率判断 HFR、按 HDR 标记优先 HDR 模型，同档优先 V1，缺少时回退 V0 NEG。
 5. 选择具体显卡后：
-   - CUDA：优先 `cuda\vmafx-score-cuda.exe`，缺失时用零拷贝构建；通过 `CUDA_VISIBLE_DEVICES=<index>` 和 `--cuda-device <index>` 锁定显卡。
+   - CUDA：优先 `cuda\vmafx-score-cuda-zc.exe`（存在且依赖齐全时），否则用 `cuda\vmafx-score-cuda.exe`；通过 `CUDA_VISIBLE_DEVICES=<index>` 和 `--cuda-device <index>` 锁定显卡。零拷贝 exe 在不支持的情况下会自行回退 pipe。
    - HIP：`hip\vmafx-score-hip.exe`，传 `--device <index>`。
    - SYCL：`sycl\vmafx-score-sycl.exe`，通过 `ONEAPI_DEVICE_SELECTOR=level_zero:<index>` 选卡；设备列表由同目录 `sycl-ls.exe --verbose` 解析。
    - CPU：根目录 `vmafx-score.exe`。
@@ -118,14 +118,19 @@ dotnet build .\src\plugin\VmafxBridge.vbproj -c Release `
 | HDR-VMAF 3d0h，320x180 10-bit PQ，CUDA 同源 | `mean=100.000000`，`backend=cuda` |
 | HDR-VMAF 3d0h，320x180 10-bit PQ，CUDA + 模糊 | `mean=0.000000`，`backend=cuda`，与 CPU 一致 |
 | HDR-VMAF 3d0h，1920x1080 10-bit PQ，CUDA 24 帧 | `mean=99.921276`，`backend=cuda`，GPU 利用率 39–62% |
+| HDR-VMAF 零拷贝，1920x1080 10-bit PQ，CUDA 同源 | `mean=99.999460`，`decode=cuda` |
+| HDR-VMAF 零拷贝，1920x1080 10-bit PQ，CUDA + 模糊 | `mean=19.062837`；主机 pipe 为 `19.105843`（Δ0.043） |
+| HDR-VMAF 零拷贝，320x180 → 1920x1080 与 3840x2160 → 1920x1080 | 均在 `decode=cuda` 完成设备侧缩放与 ICtCp 转换 |
+| HDR 元数据保真，mastering/CLL 只在一侧 | `metadata_score=0`、`presence_mismatch_frames=24`，VMAF 仍按像素给出 91.887170 |
 
 ## 限制
 
 - AMD HIP 当前机器没有 AMD GPU，UI 会提示未检测到设备；真实 HIP 评分器待 AMD 机器验证。
 - 当前 SYCL 评分器二进制不认识 `--device`，因此选卡靠 `ONEAPI_DEVICE_SELECTOR` 和 `sycl-ls`；未在 Intel GPU 上实测。
-- HDR-VMAF 在 CUDA 上仍由主机 zimg 做 10-bit→16-bit ICtCp 转换，再上传设备；GPU 负责特征与 pooling，不是零拷贝。
-- HDR-VMAF 在 HIP/SYCL 上仍回退主机评分；页面顶部会显示 scorer 返回的实际后端，不伪装成 GPU。
-- 不解析 Dolby Vision RPU / HDR10+ 动态元数据；HDR/SDR 混合 transfer 会被拒绝。
+- HDR-VMAF 在 CUDA 零拷贝路径上已改为设备侧 10-bit P010 → 16-bit ICtCp，并按模型显示尺寸做 GPU 缩放；缩放 luma 用双线性，主机 zimg 下采样用 Lanczos、上采样用 bicubic，因此 4K→1080 自评约 99.75，同尺寸路径约 99.9995。
+- HDR-VMAF 在 HIP/SYCL 上已启用 GPU 特征路径；10-bit 主机帧由 VMAFx 转成模型 target 后上传设备。真实 AMD/Intel 硬件尚未验收。
+- Dolby Vision RPU / HDR10+ / mastering display / MaxCLL/MaxFALL 已在 CUDA 零拷贝路径解析为独立 `metadata_score`，默认不改变 VMAF；pipe 路径没有 frame side data，返回 `metadata.available=false`。
+- HDR/SDR 混合 transfer 会被拒绝；HLG 明确拒绝（HDR-VMAF v1.1.8 不支持）。
 - 不打包 FFmpeg；没有可用的 `ffmpeg.exe` / `ffprobe.exe` 时无法执行 PSNR/SSIM/XPSNR，也无法解码视频供 VMAFx 评分。
 
 ## 许可证

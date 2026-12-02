@@ -1599,6 +1599,9 @@ Public Class VmafxQualityForm
                 args.Add(加速设备.ToString(CultureInfo.InvariantCulture))
             End If
             If 加速后端 = ScorerRun.BackendCuda Then
+                ' 零拷贝评分器优先走 CUDA 设备帧；不支持时会自行回退 pipe。
+                args.Add("--decode")
+                args.Add("cuda")
                 args.Add("--cuda-device")
                 args.Add(加速设备.ToString(CultureInfo.InvariantCulture))
             End If
@@ -1737,6 +1740,10 @@ Public Class VmafxQualityForm
                         追加FFmpeg输出记录("评分后端：" & actualName)
                     End If
                     追加FFmpeg输出记录("评分完成：" & line)
+                    Dim metadataScore = 获取Json数字(root, "metadata_score")
+                    If Not Double.IsNaN(metadataScore) AndAlso metadataScore < 99.999 Then
+                        追加FFmpeg输出记录("HDR 元数据保真：" & metadataScore.ToString("F3", CultureInfo.InvariantCulture))
+                    End If
                     Return
                 ElseIf eventName = "error" Then
                     追加FFmpeg输出记录("VMAFx 错误：" & 获取Json字符串(root, "message"))

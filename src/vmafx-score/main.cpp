@@ -34,6 +34,7 @@
 #include <vmafx/context.h>
 #include <vmafx/model.h>
 #include <vmafx/score.h>
+#include "hdr_convert_ptx.h"
 #endif
 #ifdef VMAFX_ZEROCOPY_CUDA
 extern "C" {
@@ -44,6 +45,12 @@ extern "C" {
 #include <libavutil/pixdesc.h>
 #include <libavutil/error.h>
 }
+#endif
+
+#if defined(VMAFX_ZEROCOPY_CUDA)
+#include <libavutil/mastering_display_metadata.h>
+#include <libavutil/hdr_dynamic_metadata.h>
+#include <libavutil/dovi_meta.h>
 #endif
 
 #include <algorithm>
@@ -462,6 +469,50 @@ static int model_target_bit_depth(const std::string &json)
     return value;
 }
 
+static std::string json_string_after(const std::string &json, const char *key, size_t start)
+{
+    const std::string needle = std::string("\"") + key + "\"";
+    const size_t at = json.find(needle, start);
+    if (at == std::string::npos) return {};
+    const size_t colon = json.find(':', at + needle.size());
+    if (colon == std::string::npos) return {};
+    size_t p = json.find('"', colon + 1);
+    if (p == std::string::npos) return {};
+    const size_t end = json.find('"', p + 1);
+    if (end == std::string::npos) return {};
+    return json.substr(p + 1, end - p - 1);
+}
+
+// The colour and geometry of a model's conversion_target.  Returns false when
+// the model names a target this scorer's CUDA HDR converter does not implement.
+static bool model_hdr_target(const std::string &json, VmafxFrameDesc &desc)
+{
+    const size_t target = json.find("\"conversion_target\"");
+    if (target == std::string::npos) return false;
+    const size_t colorspace = json.find("\"colorspace\"", target);
+    if (colorspace == std::string::npos) return false;
+
+    const std::string range = json_string_after(json, "range", colorspace);
+    const std::string primaries = json_string_after(json, "primaries", colorspace);
+    const std::string trc = json_string_after(json, "trc", colorspace);
+    const std::string matrix = json_string_after(json, "matrix", colorspace);
+    const std::string pixel_format = json_string_after(json, "pixel_format", target);
+
+    if (range != "limited" || primaries != "bt2020" || trc != "smpte2084" ||
+        matrix != "ictcp" || pixel_format != "420")
+        return false;
+
+    desc = VMAFX_FRAME_DESC_INIT;
+    desc.pix_fmt = VMAFX_PIXEL_FORMAT_YUV420P;
+    desc.bpc = (uint32_t)model_target_bit_depth(json);
+    if (desc.bpc != 16) return false;
+    desc.color.range = VMAFX_COLOR_RANGE_LIMITED;
+    desc.color.primaries = VMAFX_COLOR_PRIMARIES_BT2020;
+    desc.color.trc = VMAFX_COLOR_TRC_SMPTE2084;
+    desc.color.matrix = VMAFX_COLOR_MATRIX_ICTCP;
+    return true;
+}
+
 // The size vmaf_conversion_policy_scale() scales `w`x`h` to for
 // `display_resolution`: the short side becomes the display resolution, the long
 // side keeps the aspect ratio rounded to the nearest even pixel. A source
@@ -877,8 +928,16 @@ static void validate_cuda_frame(AVFrame *f, int out_w, int out_h)
         throw ZeroCopyUnavailable("CUDA frame has no luma/chroma plane");
 }
 
+static void validate_hdr_p010_frame(AVFrame *f)
+{
+    auto *fc = reinterpret_cast<AVHWFramesContext *>(f->hw_frames_ctx->data);
+    if (!fc || fc->sw_format != AV_PIX_FMT_P010)
+        throw ZeroCopyUnavailable("HDR zero-copy needs P010 CUDA frames; using the pipe path");
+}
+
 static VmafxFrame *import_device_frame(VmafxContext *ctx, VmafxDevice *dev, AVFrame *f,
-                                       const char *input, std::string &why){
+                                       const char *input, std::string &why)
+{
     auto *fc = reinterpret_cast<AVHWFramesContext *>(f->hw_frames_ctx->data);
     const bool ten_bit = fc->sw_format == AV_PIX_FMT_P010;
 
@@ -914,6 +973,427 @@ static VmafxFrame *import_device_frame(VmafxContext *ctx, VmafxDevice *dev, AVFr
     return vf;
 }
 
+#if defined(VMAFX_ZEROCOPY_CUDA)
+// ---------------------------------------------------------------------------
+// Dynamic/static HDR metadata fidelity
+//
+// HDR-VMAF scores PQ ICtCp pixels, not metadata. Two encodes can be
+// bit-identical and still render differently if one carries Dolby Vision RPU
+// or HDR10+ while the other does not. This report measures that separate
+// dimension; it is never folded into the VMAF score unless the caller opts in.
+// ---------------------------------------------------------------------------
+
+static double meta_rat(AVRational r)
+{
+    return r.den ? (double)r.num / (double)r.den : 0.0;
+}
+
+static double meta_pq_nits(double nits)
+{
+    if (!(nits > 0.0)) return 0.0;
+    const double y = std::pow(std::min(nits, 10000.0) / 10000.0, 0.1593017578125);
+    return std::pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+
+static double meta_pq_linear(double v)
+{
+    return meta_pq_nits(std::min(std::max(v, 0.0), 1.0) * 10000.0);
+}
+
+static double meta_abs(double a, double b) { return std::fabs(a - b); }
+
+struct HdrMetadata {
+    bool has_mastering = false;
+    bool has_luminance = false;
+    double mastering_min = 0.0, mastering_max = 0.0;
+    bool has_primaries = false;
+    double primaries[8] = {}; // rx, ry, gx, gy, bx, by, wx, wy
+
+    bool has_cll = false;
+    unsigned max_cll = 0, max_fall = 0;
+
+    bool has_dovi = false;
+    int dovi_profile = 0, dovi_level = 0;
+    bool dovi_bl = false, dovi_el = false;
+    bool has_dovi_l1 = false;
+    double dovi_l1_min = 0, dovi_l1_max = 0, dovi_l1_avg = 0; // normalized 0..1
+    bool has_dovi_l2 = false;
+    double dovi_l2_target = 0, dovi_l2_slope = 0, dovi_l2_offset = 0;
+    double dovi_l2_power = 0, dovi_l2_chroma = 0, dovi_l2_sat = 0, dovi_l2_ms = 0;
+    bool has_dovi_l5 = false;
+    unsigned dovi_l5_left = 0, dovi_l5_right = 0, dovi_l5_top = 0, dovi_l5_bottom = 0;
+    bool has_dovi_l6 = false;
+    double dovi_l6_max = 0, dovi_l6_min = 0;
+    unsigned dovi_l6_cll = 0, dovi_l6_fall = 0;
+
+    bool has_hdr10plus = false;
+    double hdr10_target_max = 0; // nits
+    double hdr10_maxscl[3] = {};
+    double hdr10_avg = 0;
+    int hdr10_percentiles = 0;
+    double hdr10_percentile[15] = {};
+    double hdr10_bright_fraction = 0;
+    bool hdr10_tone_mapping = false;
+    double hdr10_knee_x = 0, hdr10_knee_y = 0;
+    int hdr10_bezier_count = 0;
+    double hdr10_bezier[15] = {};
+    double hdr10_sat_weight = 0;
+};
+
+static HdrMetadata extract_hdr_metadata(const AVFrame *f)
+{
+    HdrMetadata m;
+    for (int i = 0; f && i < f->nb_side_data; ++i) {
+        const AVFrameSideData *sd = f->side_data[i];
+        if (!sd || !sd->data) continue;
+        switch (sd->type) {
+        case AV_FRAME_DATA_MASTERING_DISPLAY_METADATA: {
+            const auto *md = (const AVMasteringDisplayMetadata *)sd->data;
+            m.has_mastering = true;
+            if (md->has_luminance) {
+                m.has_luminance = true;
+                m.mastering_min = meta_rat(md->min_luminance);
+                m.mastering_max = meta_rat(md->max_luminance);
+            }
+            if (md->has_primaries) {
+                m.has_primaries = true;
+                for (int p = 0; p < 3; ++p) {
+                    m.primaries[p * 2] = meta_rat(md->display_primaries[p][0]);
+                    m.primaries[p * 2 + 1] = meta_rat(md->display_primaries[p][1]);
+                }
+                m.primaries[6] = meta_rat(md->white_point[0]);
+                m.primaries[7] = meta_rat(md->white_point[1]);
+            }
+            break;
+        }
+        case AV_FRAME_DATA_CONTENT_LIGHT_LEVEL: {
+            const auto *cl = (const AVContentLightMetadata *)sd->data;
+            m.has_cll = true;
+            m.max_cll = cl->MaxCLL;
+            m.max_fall = cl->MaxFALL;
+            break;
+        }
+        case AV_FRAME_DATA_DOVI_METADATA: {
+            const auto *dm = (const AVDOVIMetadata *)sd->data;
+            const auto *h = av_dovi_get_header(dm);
+            m.has_dovi = true;
+            m.dovi_profile = h->vdr_rpu_profile;
+            m.dovi_level = h->vdr_rpu_level;
+            m.dovi_bl = h->bl_bit_depth > 0;
+            m.dovi_el = h->el_bit_depth > 0;
+            auto find_level = [dm](uint8_t level) -> const AVDOVIDmData * {
+                for (int i = 0; i < dm->num_ext_blocks; ++i) {
+                    const auto *blk = av_dovi_get_ext(dm, i);
+                    if (blk->level == level) return blk;
+                }
+                return nullptr;
+            };
+            if (const auto *l1 = find_level(1)) {
+                m.has_dovi_l1 = true;
+                m.dovi_l1_min = l1->l1.min_pq / 4095.0;
+                m.dovi_l1_max = l1->l1.max_pq / 4095.0;
+                m.dovi_l1_avg = l1->l1.avg_pq / 4095.0;
+            }
+            if (const auto *l2 = find_level(2)) {
+                m.has_dovi_l2 = true;
+                m.dovi_l2_target = l2->l2.target_max_pq / 4095.0;
+                m.dovi_l2_slope = l2->l2.trim_slope / 4095.0;
+                m.dovi_l2_offset = l2->l2.trim_offset / 4095.0;
+                m.dovi_l2_power = l2->l2.trim_power / 4095.0;
+                m.dovi_l2_chroma = l2->l2.trim_chroma_weight / 4095.0;
+                m.dovi_l2_sat = l2->l2.trim_saturation_gain / 4095.0;
+                m.dovi_l2_ms = l2->l2.ms_weight / 4095.0;
+            }
+            if (const auto *l5 = find_level(5)) {
+                m.has_dovi_l5 = true;
+                m.dovi_l5_left = l5->l5.left_offset;
+                m.dovi_l5_right = l5->l5.right_offset;
+                m.dovi_l5_top = l5->l5.top_offset;
+                m.dovi_l5_bottom = l5->l5.bottom_offset;
+            }
+            if (const auto *l6 = find_level(6)) {
+                m.has_dovi_l6 = true;
+                m.dovi_l6_max = l6->l6.max_luminance;
+                m.dovi_l6_min = l6->l6.min_luminance;
+                m.dovi_l6_cll = l6->l6.max_cll;
+                m.dovi_l6_fall = l6->l6.max_fall;
+            }
+            break;
+        }
+        case AV_FRAME_DATA_DYNAMIC_HDR_PLUS: {
+            const auto *hp = (const AVDynamicHDRPlus *)sd->data;
+            m.has_hdr10plus = true;
+            m.hdr10_target_max = meta_rat(hp->targeted_system_display_maximum_luminance) * 0.0001;
+            const auto &p = hp->params[0];
+            for (int c = 0; c < 3; ++c) m.hdr10_maxscl[c] = meta_rat(p.maxscl[c]);
+            m.hdr10_avg = meta_rat(p.average_maxrgb);
+            m.hdr10_percentiles = std::min<int>(p.num_distribution_maxrgb_percentiles, 15);
+            for (int k = 0; k < m.hdr10_percentiles; ++k)
+                m.hdr10_percentile[k] = meta_rat(p.distribution_maxrgb[k].percentile);
+            m.hdr10_bright_fraction = meta_rat(p.fraction_bright_pixels);
+            m.hdr10_tone_mapping = p.tone_mapping_flag != 0;
+            m.hdr10_knee_x = meta_rat(p.knee_point_x);
+            m.hdr10_knee_y = meta_rat(p.knee_point_y);
+            m.hdr10_bezier_count = std::min<int>(p.num_bezier_curve_anchors, 15);
+            for (int k = 0; k < m.hdr10_bezier_count; ++k)
+                m.hdr10_bezier[k] = meta_rat(p.bezier_curve_anchors[k]);
+            m.hdr10_sat_weight = meta_rat(p.color_saturation_weight);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    return m;
+}
+
+struct HdrMetadataError {
+    bool any = false;
+    double total = 0.0; // 0 = identical metadata, 1 = maximally different
+    double dovi = 0.0, hdr10plus = 0.0, stat = 0.0;
+    bool has_dovi = false, has_hdr10plus = false, has_static = false;
+};
+
+static double compare_static_metadata(const HdrMetadata &a, const HdrMetadata &b)
+{
+    double sum = 0.0;
+    int n = 0;
+    if (a.has_mastering || b.has_mastering) {
+        if (a.has_mastering != b.has_mastering) {
+            sum += 1.0;
+            ++n;
+        } else {
+            double sub = 0.0;
+            int sn = 0;
+            if (a.has_luminance && b.has_luminance) {
+                sub += meta_abs(meta_pq_nits(a.mastering_max), meta_pq_nits(b.mastering_max));
+                sub += meta_abs(meta_pq_nits(a.mastering_min), meta_pq_nits(b.mastering_min));
+                sn += 2;
+            } else if (a.has_luminance != b.has_luminance) {
+                sub += 1.0;
+                ++sn;
+            }
+            if (a.has_primaries && b.has_primaries) {
+                double pd = 0.0;
+                for (int k = 0; k < 8; ++k) pd = std::max(pd, meta_abs(a.primaries[k], b.primaries[k]));
+                sub += std::min(pd / 0.2, 1.0);
+                ++sn;
+            } else if (a.has_primaries != b.has_primaries) {
+                sub += 1.0;
+                ++sn;
+            }
+            sum += sn ? sub / sn : 1.0;
+            ++n;
+        }
+    }
+    if (a.has_cll || b.has_cll) {
+        if (a.has_cll != b.has_cll) {
+            sum += 1.0;
+            ++n;
+        } else {
+            const double d = std::max(meta_abs(meta_pq_nits(a.max_cll), meta_pq_nits(b.max_cll)),
+                                      meta_abs(meta_pq_nits(a.max_fall), meta_pq_nits(b.max_fall)));
+            sum += std::min(d * 4.0, 1.0);
+            ++n;
+        }
+    }
+    return n ? sum / n : 0.0;
+}
+
+static double compare_dovi_metadata(const HdrMetadata &a, const HdrMetadata &b)
+{
+    double sum = 0.0, weight = 0.0;
+
+    double header = 0.0;
+    if (a.dovi_profile != b.dovi_profile) header += 0.6;
+    if (a.dovi_level != b.dovi_level) header += 0.2;
+    if (a.dovi_bl != b.dovi_bl) header += 0.1;
+    if (a.dovi_el != b.dovi_el) header += 0.1;
+    sum += std::min(header, 1.0) * 0.2;
+    weight += 0.2;
+
+    if (a.has_dovi_l1 || b.has_dovi_l1) {
+        double e = 1.0;
+        if (a.has_dovi_l1 && b.has_dovi_l1)
+            e = (meta_abs(a.dovi_l1_min, b.dovi_l1_min) +
+                 meta_abs(a.dovi_l1_max, b.dovi_l1_max) +
+                 meta_abs(a.dovi_l1_avg, b.dovi_l1_avg)) / 3.0;
+        sum += e * 0.45;
+        weight += 0.45;
+    }
+    if (a.has_dovi_l2 || b.has_dovi_l2) {
+        double e = 1.0;
+        if (a.has_dovi_l2 && b.has_dovi_l2) {
+            e = (meta_abs(a.dovi_l2_target, b.dovi_l2_target) +
+                 meta_abs(a.dovi_l2_slope, b.dovi_l2_slope) +
+                 meta_abs(a.dovi_l2_offset, b.dovi_l2_offset) +
+                 meta_abs(a.dovi_l2_power, b.dovi_l2_power) +
+                 meta_abs(a.dovi_l2_chroma, b.dovi_l2_chroma) +
+                 meta_abs(a.dovi_l2_sat, b.dovi_l2_sat) +
+                 meta_abs(a.dovi_l2_ms, b.dovi_l2_ms)) / 7.0;
+        }
+        sum += e * 0.25;
+        weight += 0.25;
+    }
+    if (a.has_dovi_l5 || b.has_dovi_l5) {
+        double e = 1.0;
+        if (a.has_dovi_l5 && b.has_dovi_l5)
+            e = (a.dovi_l5_left == b.dovi_l5_left && a.dovi_l5_right == b.dovi_l5_right &&
+                 a.dovi_l5_top == b.dovi_l5_top && a.dovi_l5_bottom == b.dovi_l5_bottom)
+                    ? 0.0
+                    : 1.0;
+        sum += e * 0.1;
+        weight += 0.1;
+    }
+    return weight ? sum / weight : 0.0;
+}
+
+static double compare_hdr10plus_metadata(const HdrMetadata &a, const HdrMetadata &b)
+{
+    double sum = 0.0, weight = 0.0;
+
+    auto add = [&](double e, double w) {
+        sum += std::min(std::max(e, 0.0), 1.0) * w;
+        weight += w;
+    };
+
+    add(meta_abs(meta_pq_nits(a.hdr10_target_max), meta_pq_nits(b.hdr10_target_max)) * 4.0, 0.15);
+    double scl = 0.0;
+    for (int c = 0; c < 3; ++c)
+        scl = std::max(scl, meta_abs(meta_pq_linear(a.hdr10_maxscl[c]), meta_pq_linear(b.hdr10_maxscl[c])));
+    add(scl, 0.20);
+    add(meta_abs(meta_pq_linear(a.hdr10_avg), meta_pq_linear(b.hdr10_avg)), 0.15);
+
+    if (a.hdr10_percentiles || b.hdr10_percentiles) {
+        double e = 1.0;
+        if (a.hdr10_percentiles == b.hdr10_percentiles && a.hdr10_percentiles > 0) {
+            e = 0.0;
+            for (int k = 0; k < a.hdr10_percentiles; ++k)
+                e += meta_abs(meta_pq_linear(a.hdr10_percentile[k]), meta_pq_linear(b.hdr10_percentile[k]));
+            e /= a.hdr10_percentiles;
+        }
+        add(e, 0.20);
+    }
+    add(meta_abs(a.hdr10_bright_fraction, b.hdr10_bright_fraction), 0.10);
+
+    if (a.hdr10_tone_mapping || b.hdr10_tone_mapping) {
+        double e = 1.0;
+        if (a.hdr10_tone_mapping && b.hdr10_tone_mapping) {
+            e = (meta_abs(a.hdr10_knee_x, b.hdr10_knee_x) + meta_abs(a.hdr10_knee_y, b.hdr10_knee_y)) / 2.0;
+            if (a.hdr10_bezier_count == b.hdr10_bezier_count && a.hdr10_bezier_count > 0) {
+                double bd = 0.0;
+                for (int k = 0; k < a.hdr10_bezier_count; ++k)
+                    bd += meta_abs(a.hdr10_bezier[k], b.hdr10_bezier[k]);
+                e = (e + bd / a.hdr10_bezier_count) / 2.0;
+            }
+        }
+        add(e, 0.10);
+    }
+    add(meta_abs(a.hdr10_sat_weight, b.hdr10_sat_weight) / 8.0, 0.10);
+    return weight ? sum / weight : 0.0;
+}
+
+static HdrMetadataError compare_hdr_metadata(const HdrMetadata &a, const HdrMetadata &b)
+{
+    HdrMetadataError e;
+    e.has_dovi = a.has_dovi || b.has_dovi;
+    e.has_hdr10plus = a.has_hdr10plus || b.has_hdr10plus;
+    e.has_static = a.has_mastering || b.has_mastering || a.has_cll || b.has_cll;
+    e.any = e.has_dovi || e.has_hdr10plus || e.has_static;
+    if (!e.any) return e;
+
+    double sum = 0.0, weight = 0.0;
+    if (e.has_dovi) {
+        e.dovi = (a.has_dovi != b.has_dovi) ? 1.0 : compare_dovi_metadata(a, b);
+        sum += e.dovi * 0.45;
+        weight += 0.45;
+    }
+    if (e.has_hdr10plus) {
+        e.hdr10plus = (a.has_hdr10plus != b.has_hdr10plus) ? 1.0 : compare_hdr10plus_metadata(a, b);
+        sum += e.hdr10plus * 0.40;
+        weight += 0.40;
+    }
+    if (e.has_static) {
+        e.stat = compare_static_metadata(a, b);
+        sum += e.stat * 0.15;
+        weight += 0.15;
+    }
+    e.total = weight ? sum / weight : 0.0;
+    return e;
+}
+
+struct HdrMetadataSummary {
+    unsigned frames = 0;
+    unsigned frames_with_metadata = 0;
+    unsigned presence_mismatch_frames = 0;
+    unsigned dovi_frames = 0;
+    unsigned hdr10plus_frames = 0;
+    unsigned mastering_frames = 0;
+    unsigned cll_frames = 0;
+    double score_sum = 0.0, error_sum = 0.0;
+    double min_score = 100.0, max_score = 0.0;
+    double dovi_error_sum = 0.0, hdr10plus_error_sum = 0.0, static_error_sum = 0.0;
+    unsigned dovi_frames_seen = 0, hdr10plus_frames_seen = 0, static_frames_seen = 0;
+
+    void observe(const AVFrame *ref, const AVFrame *dist)
+    {
+        ++frames;
+        HdrMetadata ra = extract_hdr_metadata(ref);
+        HdrMetadata rb = extract_hdr_metadata(dist);
+        HdrMetadataError e = compare_hdr_metadata(ra, rb);
+        if (!e.any) return;
+        ++frames_with_metadata;
+        if ((ra.has_dovi != rb.has_dovi) || (ra.has_hdr10plus != rb.has_hdr10plus) ||
+            (ra.has_mastering != rb.has_mastering) || (ra.has_cll != rb.has_cll))
+            ++presence_mismatch_frames;
+        if (ra.has_dovi || rb.has_dovi) ++dovi_frames;
+        if (ra.has_hdr10plus || rb.has_hdr10plus) ++hdr10plus_frames;
+        if (ra.has_mastering || rb.has_mastering) ++mastering_frames;
+        if (ra.has_cll || rb.has_cll) ++cll_frames;
+        if (e.has_dovi) {
+            dovi_error_sum += e.dovi;
+            ++dovi_frames_seen;
+        }
+        if (e.has_hdr10plus) {
+            hdr10plus_error_sum += e.hdr10plus;
+            ++hdr10plus_frames_seen;
+        }
+        if (e.has_static) {
+            static_error_sum += e.stat;
+            ++static_frames_seen;
+        }
+        const double score = 100.0 * (1.0 - std::min(std::max(e.total, 0.0), 1.0));
+        score_sum += score;
+        error_sum += e.total;
+        min_score = std::min(min_score, score);
+        max_score = std::max(max_score, score);
+    }
+
+    double mean_score() const
+    {
+        return frames_with_metadata ? score_sum / frames_with_metadata : 100.0;
+    }
+    double mean_error() const
+    {
+        return frames_with_metadata ? error_sum / frames_with_metadata : 0.0;
+    }
+};
+
+#endif // VMAFX_ZEROCOPY_CUDA
+
+struct CudaContextScope {
+    CUcontext previous = nullptr;
+    bool active = false;
+    explicit CudaContextScope(CUcontext ctx)
+    {
+        if (ctx) active = cuCtxPushCurrent(ctx) == CUDA_SUCCESS;
+    }
+    ~CudaContextScope()
+    {
+        if (active) cuCtxPopCurrent(&previous);
+    }
+};
+
 struct ZeroCopySession {
     AVBufferRef *hw = nullptr;
     AVCUDADeviceContext *cu = nullptr;
@@ -924,10 +1404,24 @@ struct ZeroCopySession {
     VmafxModel *model = nullptr;
     std::string device_name;
 
+    // HDR10 zero-copy: convert decoded P010 frames to the model's 16-bit
+    // ICtCp target on the same CUDA stream VMAFx scores on.  `hdr_desc` is
+    // the model's conversion target; `hdr_pool` holds target frames.
+    bool hdr_zero_copy = false;
+    VmafxFrameDesc hdr_desc = VMAFX_FRAME_DESC_INIT;
+    VmafxFramePool *hdr_pool = nullptr;
+    CUmodule hdr_module = nullptr;
+    CUfunction hdr_luma = nullptr;
+    CUfunction hdr_chroma = nullptr;
+    CUdeviceptr hdr_scratch = 0;
+    size_t hdr_scratch_bytes = 0;
+    CUstream stream = nullptr;
+
     ~ZeroCopySession() { cleanup(); }
 
     void cleanup()
     {
+        CudaContextScope cuda_scope(cu ? cu->cuda_ctx : nullptr);
         if (ctx) {
             VmafxError *err = nullptr;
             vmafx_context_destroy(ctx, &err);
@@ -936,8 +1430,27 @@ struct ZeroCopySession {
         }
         vmafx_model_unref(model);
         model = nullptr;
+        if (hdr_pool) {
+            vmafx_frame_pool_destroy(hdr_pool);
+            hdr_pool = nullptr;
+        }
         vmafx_device_unref(dev);
         dev = nullptr;
+        if (hdr_scratch) {
+            if (cuda_scope.active) cuMemFree(hdr_scratch);
+            hdr_scratch = 0;
+            hdr_scratch_bytes = 0;
+        }
+        if (hdr_module) {
+            if (cuda_scope.active) cuModuleUnload(hdr_module);
+            hdr_module = nullptr;
+            hdr_luma = nullptr;
+            hdr_chroma = nullptr;
+        }
+        if (stream) {
+            if (cuda_scope.active) cuStreamDestroy(stream);
+            stream = nullptr;
+        }
         ref.close();
         dist.close();
         av_buffer_unref(&hw);
@@ -965,19 +1478,36 @@ struct ZeroCopySession {
     }
 
     void configure(const ScoreOptions &opt, bool hdr_model,
-                   const VmafxColor &ref_color, const VmafxColor &dist_color)
+                   const VmafxColor &ref_color, const VmafxColor &dist_color,
+                   bool enable_hdr_zero_copy, const VmafxFrameDesc &hdr_target)
     {
         if (!cu || !cu->cuda_ctx)
             throw ZeroCopyUnavailable("CUDA device context has no CUDA context after decoding");
+        CudaContextScope cuda_scope(cu->cuda_ctx);
+        if (!cuda_scope.active)
+            throw ZeroCopyUnavailable("cuCtxPushCurrent failed; using the pipe path");
+        hdr_zero_copy = enable_hdr_zero_copy;
+        if (hdr_zero_copy)
+            hdr_desc = hdr_target;
+
+        // Use one stream for the converter, VMAFx's feature kernels and frame
+        // release, so the converted frame is ordered before its readers.
+        if (hdr_zero_copy) {
+            CUresult cr = cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING);
+            if (cr != CUDA_SUCCESS)
+                throw ZeroCopyUnavailable("cuStreamCreate failed: " + std::to_string((int)cr));
+        }
+
         VmafxDeviceDesc dd = VMAFX_DEVICE_DESC_INIT;
         dd.backend = VMAFX_BACKEND_CUDA;
         dd.index = -1;
         dd.external[0] = (uintptr_t)cu->cuda_ctx;
         // FFmpeg 8 deliberately leaves AVCUDADeviceContext.stream NULL, which
         // means "the default CUstream". VMAFx cannot use the special legacy
-        // handle as an external stream, so let it create a stream in the same
-        // context and synchronise the decoded frame with cuCtxSynchronize().
-        dd.external[1] = cu->stream ? (uintptr_t)cu->stream : (uintptr_t)0;
+        // handle as an external stream, so it either creates a stream in the
+        // same context (pipe path) or uses ours (HDR zero-copy).
+        dd.external[1] = hdr_zero_copy ? (uintptr_t)stream
+                                       : (cu->stream ? (uintptr_t)cu->stream : (uintptr_t)0);
         VmafxError *err = nullptr;
         VmafxStatus st = vmafx_device_create(&dd, &dev, &err);
         if (st != VMAFX_OK) throw_zero(st, err, "vmafx_device_create(CUDA)");
@@ -1005,9 +1535,130 @@ struct ZeroCopySession {
         if (st != VMAFX_OK) throw_zero(st, err, "vmafx_context_use_model");
 
         if (hdr_model) {
-            st = vmafx_context_set_default_color(ctx, &ref_color, &dist_color, &err);
+            // On the zero-copy path the frames handed to VMAFx are already
+            // 16-bit ICtCp, so their declared color is the model target. On the
+            // pipe path they are still the decoded PQ/BT.2020 pictures and zimg
+            // has to perform the conversion.
+            const VmafxColor &model_ref_color = hdr_zero_copy ? hdr_desc.color : ref_color;
+            const VmafxColor &model_dist_color = hdr_zero_copy ? hdr_desc.color : dist_color;
+            st = vmafx_context_set_default_color(ctx, &model_ref_color, &model_dist_color, &err);
             if (st != VMAFX_OK) throw_zero(st, err, "vmafx_context_set_default_color");
         }
+
+        if (hdr_zero_copy) {
+            CUresult cr = cuModuleLoadData(&hdr_module, kHdrConvertPtx);
+            if (cr != CUDA_SUCCESS)
+                throw ZeroCopyUnavailable("cuModuleLoadData(HDR kernel) failed: " + std::to_string((int)cr));
+            cr = cuModuleGetFunction(&hdr_luma, hdr_module, "vmafx_hdr10_to_ictcp_444");
+            if (cr == CUDA_SUCCESS)
+                cr = cuModuleGetFunction(&hdr_chroma, hdr_module, "vmafx_hdr10_ictcp_chroma_420");
+            if (cr != CUDA_SUCCESS)
+                throw ZeroCopyUnavailable("cuModuleGetFunction(HDR kernel) failed: " + std::to_string((int)cr));
+
+            const size_t pixels = (size_t)hdr_desc.w * hdr_desc.h;
+            hdr_scratch_bytes = pixels * 2 * sizeof(unsigned short);
+            cr = cuMemAlloc(&hdr_scratch, hdr_scratch_bytes);
+            if (cr != CUDA_SUCCESS)
+                throw ZeroCopyUnavailable("cuMemAlloc(HDR scratch) failed: " + std::to_string((int)cr));
+
+            uint32_t max_frames = vmafx_context_max_in_flight(ctx);
+            if (max_frames < 1) max_frames = 1;
+            st = vmafx_frame_pool_create(dev, &hdr_desc, max_frames * 2 + 8, &hdr_pool, &err);
+            if (st != VMAFX_OK) throw_zero(st, err, "vmafx_frame_pool_create(HDR target)");
+        }
+    }
+
+    VmafxFrame *convert_hdr_frame(VmafxFrame *src, const char *input, std::string &why)
+    {
+        CudaContextScope cuda_scope(cu ? cu->cuda_ctx : nullptr);
+        if (!cuda_scope.active) {
+            why = "cuCtxPushCurrent failed for HDR conversion";
+            vmafx_frame_unref(src);
+            return nullptr;
+        }
+        VmafxError *err = nullptr;
+        VmafxFrame *dst = nullptr;
+        VmafxStatus st = vmafx_frame_pool_acquire(hdr_pool, &dst, &err);
+        if (st != VMAFX_OK) {
+            why = std::string("vmafx_frame_pool_acquire(") + input + ") failed";
+            if (err) {
+                const char *detail = vmafx_error_message(err);
+                if (detail && *detail) why += ": " + std::string(detail);
+                vmafx_error_free(err);
+            }
+            vmafx_frame_unref(src);
+            return nullptr;
+        }
+
+        VmafxFramePlanes sp = VMAFX_FRAME_PLANES_INIT;
+        VmafxFramePlanes dp = VMAFX_FRAME_PLANES_INIT;
+        st = vmafx_frame_planes(src, &sp, &err);
+        if (st == VMAFX_OK)
+            st = vmafx_frame_planes(dst, &dp, &err);
+        if (st != VMAFX_OK || sp.n_planes < 3 || dp.n_planes < 3 || sp.bpc != 10 ||
+            sp.w[0] == 0 || sp.h[0] == 0) {
+            why = std::string("HDR conversion cannot read ") + input + " frame planes";
+            if (err) {
+                const char *detail = vmafx_error_message(err);
+                if (detail && *detail) why += ": " + std::string(detail);
+                vmafx_error_free(err);
+            }
+            vmafx_frame_unref(dst);
+            vmafx_frame_unref(src);
+            return nullptr;
+        }
+
+        const int sw = (int)sp.w[0];
+        const int sh = (int)sp.h[0];
+        const int dw = (int)hdr_desc.w;
+        const int dh = (int)hdr_desc.h;
+        const int src_y_stride = (int)sp.stride[0];
+        const int src_u_stride = (int)sp.stride[1];
+        const int src_v_stride = (int)sp.stride[2];
+        const int dst_y_stride = (int)dp.stride[0];
+        const int dst_u_stride = (int)dp.stride[1];
+        const int dst_v_stride = (int)dp.stride[2];
+        const int scratch_stride = dw * (int)sizeof(unsigned short);
+
+        const unsigned short *sy = (const unsigned short *)sp.data[0];
+        const unsigned short *su = (const unsigned short *)sp.data[1];
+        const unsigned short *sv = (const unsigned short *)sp.data[2];
+        unsigned short *dy = (unsigned short *)dp.data[0];
+        unsigned short *du = (unsigned short *)dp.data[1];
+        unsigned short *dv = (unsigned short *)dp.data[2];
+        unsigned short *sct = (unsigned short *)hdr_scratch;
+        unsigned short *scp = sct + (size_t)dw * dh;
+
+        const unsigned int block_x = 16, block_y = 16;
+        const unsigned int luma_grid_x = (dw + 15) / 16, luma_grid_y = (dh + 15) / 16;
+        const unsigned int chroma_grid_x = ((dw + 1) / 2 + 15) / 16;
+        const unsigned int chroma_grid_y = ((dh + 1) / 2 + 15) / 16;
+
+        void *luma_args[] = {(void *)&sy, (void *)&su, (void *)&sv, (void *)&src_y_stride,
+                             (void *)&src_u_stride, (void *)&src_v_stride, (void *)&sw,
+                             (void *)&sh, (void *)&dw, (void *)&dh, (void *)&dy, (void *)&sct,
+                             (void *)&scp, (void *)&dst_y_stride, (void *)&scratch_stride};
+        CUresult cr = cuLaunchKernel(hdr_luma, luma_grid_x, luma_grid_y, 1, block_x, block_y, 1,
+                                     0, stream, luma_args, nullptr);
+        if (cr == CUDA_SUCCESS) {
+            void *chroma_args[] = {(void *)&sct, (void *)&scp, (void *)&scratch_stride,
+                                   (void *)&dw, (void *)&dh, (void *)&du, (void *)&dv,
+                                   (void *)&dst_u_stride, (void *)&dst_v_stride};
+            cr = cuLaunchKernel(hdr_chroma, chroma_grid_x, chroma_grid_y, 1, block_x, block_y, 1,
+                                0, stream, chroma_args, nullptr);
+        }
+        if (cr != CUDA_SUCCESS) {
+            why = "HDR conversion kernel failed: " + std::to_string((int)cr);
+            vmafx_frame_unref(dst);
+            vmafx_frame_unref(src);
+            return nullptr;
+        }
+
+        // The decoded AVFrame, not the imported wrapper, owns the source
+        // planes; the caller keeps it alive in PendingPair until VMAFx has
+        // consumed the converted frame.
+        vmafx_frame_unref(src);
+        return dst;
     }
 };
 
@@ -1020,12 +1671,23 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
     const std::string model_json = read_text_file(opt.model);
     const bool hdr_model = model_is_hdr(model_json);
 
-    // HDR-VMAF's conversion_target is a host-side zimg pipeline.  VMAFx
-    // rejects device pictures for that target, so a zero-copy import can
-    // never satisfy an HDR model.  Bail out before touching CUDA decode and
-    // let the pipe path handle the host conversion.
-    if (hdr_model)
-        throw ZeroCopyUnavailable("HDR model needs host picture conversion; using the pipe path");
+    // The HDR-VMAF conversion_target is a 16-bit ICtCp picture.  On the CUDA
+    // zero-copy path we can reach it without a host round trip when the decoded
+    // picture is 10-bit BT.2020/PQ; the kernel also performs the model's
+    // display-size scaling on the device.  SDR, HLG, 4:2:2 and 12-bit inputs
+    // still fall back to the host zimg pipe path.
+    VmafxFrameDesc hdr_target = VMAFX_FRAME_DESC_INIT;
+    bool hdr_zero_copy = false;
+    if (hdr_model) {
+        if (!model_hdr_target(model_json, hdr_target))
+            throw ZeroCopyUnavailable("HDR model conversion_target is not 16-bit BT.2020/PQ ICtCp; using the pipe path");
+        const int display = model_display_resolution(model_json);
+        int target_w = 0, target_h = 0;
+        hdr_target_size(ref_info.width, ref_info.height, display, target_w, target_h);
+        hdr_target.w = (uint32_t)target_w;
+        hdr_target.h = (uint32_t)target_h;
+        hdr_zero_copy = true;
+    }
 
     const int out_w = opt.scale_w > 0 ? opt.scale_w : (opt.width > 0 ? opt.width : ref_info.width);
     const int out_h = opt.scale_h > 0 ? opt.scale_h : (opt.height > 0 ? opt.height : ref_info.height);
@@ -1068,12 +1730,27 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
         if (ref_color.trc == VMAFX_COLOR_TRC_HLG || dist_color.trc == VMAFX_COLOR_TRC_HLG)
             throw std::runtime_error(
                 "HLG is not supported by HDR-VMAF v1.1.8; use an SDR model and treat the score as a lower bound");
+        if (hdr_zero_copy) {
+            const auto pq_bt2020 = [](const VmafxColor &c) {
+                return c.range == VMAFX_COLOR_RANGE_LIMITED &&
+                       c.primaries == VMAFX_COLOR_PRIMARIES_BT2020 &&
+                       c.trc == VMAFX_COLOR_TRC_SMPTE2084 &&
+                       c.matrix == VMAFX_COLOR_MATRIX_BT2020_NCL;
+            };
+            if (bitdepth != 10)
+                throw ZeroCopyUnavailable("HDR zero-copy needs 10-bit P010 input; using the pipe path");
+            if (!pq_bt2020(ref_color) || !pq_bt2020(dist_color))
+                throw ZeroCopyUnavailable(
+                    "HDR zero-copy needs limited-range BT.2020/PQ/BT.2020-NCL input; using the pipe path");
+        }
     } else if (ref_color.trc == VMAFX_COLOR_TRC_SMPTE2084 || ref_color.trc == VMAFX_COLOR_TRC_HLG) {
         std::cerr << "warning: SDR model selected for HDR input; score is not meaningful\n";
     }
 
     ZeroCopySession session;
     session.open_inputs(opt);
+
+    HdrMetadataSummary meta_summary;
 
     std::string why;
     AVFrame *rf = session.ref.next(why);
@@ -1088,6 +1765,11 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
     }
     validate_cuda_frame(rf, out_w, out_h);
     validate_cuda_frame(df, out_w, out_h);
+    if (hdr_zero_copy) {
+        validate_hdr_p010_frame(rf);
+        validate_hdr_p010_frame(df);
+    }
+    meta_summary.observe(rf, df);
     try {
         sync_cuda_decode(session.cu->cuda_ctx);
     } catch (const std::exception &e) {
@@ -1096,7 +1778,7 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
 
     // Decoding the first pair initialises the shared CUDA hwdevice; the
     // AVHWFramesContext / AVCUDADeviceContext handles are valid from here.
-    session.configure(opt, hdr_model, ref_color, dist_color);
+    session.configure(opt, hdr_model, ref_color, dist_color, hdr_zero_copy, hdr_target);
     uint32_t max_in_flight = vmafx_context_max_in_flight(session.ctx);
     if (max_in_flight < 1) max_in_flight = 1;
     std::deque<PendingPair> pending;
@@ -1109,6 +1791,22 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
         av_frame_free(&rf);
         av_frame_free(&df);
         throw ZeroCopyUnavailable(why);
+    }
+    if (hdr_zero_copy) {
+        ref_frame = session.convert_hdr_frame(ref_frame, "reference", why);
+        if (!ref_frame) {
+            vmafx_frame_unref(dist_frame);
+            av_frame_free(&rf);
+            av_frame_free(&df);
+            throw ZeroCopyUnavailable(why);
+        }
+        dist_frame = session.convert_hdr_frame(dist_frame, "distorted", why);
+        if (!dist_frame) {
+            vmafx_frame_unref(ref_frame);
+            av_frame_free(&rf);
+            av_frame_free(&df);
+            throw ZeroCopyUnavailable(why);
+        }
     }
 
     PendingPair first_pair;
@@ -1134,6 +1832,11 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
                                      std::to_string(index));
         validate_cuda_frame(rf, out_w, out_h);
         validate_cuda_frame(df, out_w, out_h);
+        if (hdr_zero_copy) {
+            validate_hdr_p010_frame(rf);
+            validate_hdr_p010_frame(df);
+        }
+        meta_summary.observe(rf, df);
         sync_cuda_decode(session.cu->cuda_ctx);
 
         ref_frame = import_device_frame(session.ctx, session.dev, rf, "reference", why);
@@ -1148,6 +1851,22 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
             av_frame_free(&rf);
             av_frame_free(&df);
             throw std::runtime_error("frame " + std::to_string(index) + ": " + why);
+        }
+        if (hdr_zero_copy) {
+            ref_frame = session.convert_hdr_frame(ref_frame, "reference", why);
+            if (!ref_frame) {
+                vmafx_frame_unref(dist_frame);
+                av_frame_free(&rf);
+                av_frame_free(&df);
+                throw std::runtime_error("frame " + std::to_string(index) + ": " + why);
+            }
+            dist_frame = session.convert_hdr_frame(dist_frame, "distorted", why);
+            if (!dist_frame) {
+                vmafx_frame_unref(ref_frame);
+                av_frame_free(&rf);
+                av_frame_free(&df);
+                throw std::runtime_error("frame " + std::to_string(index) + ": " + why);
+            }
         }
         PendingPair pair;
         pair.ref = rf;
@@ -1231,7 +1950,37 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
         out << "\"min\": " << std::fixed << std::setprecision(6) << mn << ", ";
         out << "\"max\": " << mx << ", ";
         out << "\"mean\": " << mean << ", ";
-        out << "\"harmonic_mean\": " << hm << "}}\n";
+        out << "\"harmonic_mean\": " << hm << "}},\n";
+        out << "  \"metadata\": {";
+        out << "\"available\": true, ";
+        out << "\"frames_with_metadata\": " << meta_summary.frames_with_metadata << ", ";
+        out << "\"coverage\": " << std::fixed << std::setprecision(6)
+            << (meta_summary.frames ? (double)meta_summary.frames_with_metadata / meta_summary.frames : 0.0) << ", ";
+        out << "\"mean_score\": " << meta_summary.mean_score() << ", ";
+        out << "\"min_score\": "
+            << (meta_summary.frames_with_metadata ? meta_summary.min_score : 100.0) << ", ";
+        out << "\"max_score\": "
+            << (meta_summary.frames_with_metadata ? meta_summary.max_score : 100.0) << ", ";
+        out << "\"mean_error\": " << meta_summary.mean_error() << ", ";
+        out << "\"presence_mismatch_frames\": " << meta_summary.presence_mismatch_frames << ", ";
+        out << "\"dovi_frames\": " << meta_summary.dovi_frames << ", ";
+        out << "\"hdr10plus_frames\": " << meta_summary.hdr10plus_frames << ", ";
+        out << "\"mastering_display_frames\": " << meta_summary.mastering_frames << ", ";
+        out << "\"content_light_frames\": " << meta_summary.cll_frames << ", ";
+        out << "\"components\": {";
+        out << "\"dovi\": {\"frames\": " << meta_summary.dovi_frames_seen << ", \"mean_error\": "
+            << (meta_summary.dovi_frames_seen ? meta_summary.dovi_error_sum / meta_summary.dovi_frames_seen : 0.0) << "}, ";
+        out << "\"hdr10plus\": {\"frames\": " << meta_summary.hdr10plus_frames_seen
+            << ", \"mean_error\": "
+            << (meta_summary.hdr10plus_frames_seen
+                    ? meta_summary.hdr10plus_error_sum / meta_summary.hdr10plus_frames_seen
+                    : 0.0)
+            << "}, ";
+        out << "\"static\": {\"frames\": " << meta_summary.static_frames_seen << ", \"mean_error\": "
+            << (meta_summary.static_frames_seen
+                    ? meta_summary.static_error_sum / meta_summary.static_frames_seen
+                    : 0.0)
+            << "}}}\n";
         out << "}\n";
     }
 
@@ -1240,6 +1989,8 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
               << ",\"backend\":\"cuda\",\"decode\":\"cuda\""
               << ",\"mean\":" << std::fixed << std::setprecision(6) << mean
               << ",\"min\":" << mn << ",\"max\":" << mx << ",\"harmonic_mean\":" << hm
+              << ",\"metadata_score\":" << std::fixed << std::setprecision(6)
+              << meta_summary.mean_score()
               << ",\"json\":\"" << json_escape(to_utf8(opt.json)) << "\"}" << std::endl;
     return 0;
 }
@@ -1323,24 +2074,20 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
     cfg.cpumask = 0;
 
 #if defined(VMAFX_ENABLE_CUDA) || defined(VMAFX_ENABLE_SYCL) || defined(VMAFX_ENABLE_HIP)
-    // CUDA can run a conversion_target model on the GPU: the input stays a
-    // 10-bit host picture, VMAFx converts it to the model target (16-bit
-    // ICtCp), and the CUDA upload path copies that converted picture into a
-    // 16-bit device pool. SYCL/HIP do not have the equivalent pool-format
-    // separation yet, so HDR stays on the host there.
+    // CUDA preallocates a 16-bit device pool for the HDR conversion_target and
+    // uploads the host-converted picture into it. SYCL/HIP use the normal
+    // upload path: the 10-bit host picture is converted to the model target on
+    // the host and uploaded into the backend's device pool, so HDR runs on the
+    // GPU on all three backends.
 #if defined(VMAFX_ENABLE_CUDA)
     VmafCudaState *gpu_state = nullptr;
     const bool use_gpu = !opt.gpu_off;
 #elif defined(VMAFX_ENABLE_SYCL)
     VmafSyclState *gpu_state = nullptr;
-    const bool use_gpu = !opt.gpu_off && !hdr_model;
-    if (hdr_model && !opt.gpu_off)
-        std::cerr << "warning: HDR model on SYCL uses host scoring; GPU picture pool is not enabled\n";
+    const bool use_gpu = !opt.gpu_off;
 #else
     VmafHipState *gpu_state = nullptr;
-    const bool use_gpu = !opt.gpu_off && !hdr_model;
-    if (hdr_model && !opt.gpu_off)
-        std::cerr << "warning: HDR model on HIP uses host scoring; GPU picture pool is not enabled\n";
+    const bool use_gpu = !opt.gpu_off;
 #endif
     if (use_gpu) {
 #if defined(VMAFX_ENABLE_CUDA)
@@ -1557,7 +2304,9 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
             out << "\"min\": " << std::fixed << std::setprecision(6) << mn << ", ";
             out << "\"max\": " << mx << ", ";
             out << "\"mean\": " << mean << ", ";
-            out << "\"harmonic_mean\": " << hm << "}}\n";
+            out << "\"harmonic_mean\": " << hm << "}},\n";
+            out << "  \"metadata\": {\"available\": false, \"reason\": "
+                << "\"pipe decoding carries no frame side data; use CUDA zero-copy for the HDR metadata report\"}\n";
             out << "}\n";
         }
 

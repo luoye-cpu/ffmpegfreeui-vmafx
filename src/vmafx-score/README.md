@@ -6,13 +6,15 @@
 
 | 构建 | 宏 | 解码 | 用途 |
 | --- | --- | --- | --- |
-| CPU | 无 CUDA 宏 | FFmpeg 软解 → pipe | 兜底、HDR 主机评分 |
-| 旧 CUDA | `-DVMAFX_ENABLE_CUDA` | FFmpeg 软解 → pipe，CUDA 预分配帧 | 零拷贝不可用时的 CUDA 回退；HDR 的 GPU 路径 |
-| 零拷贝 CUDA | `-DVMAFX_ENABLE_CUDA -DVMAFX_ZEROCOPY_CUDA` | `h264_cuvid` / `hevc_cuvid` 硬解，设备帧直接导入 VMAFx | SDR 8/10-bit 主力路径 |
+| CPU | 无 CUDA 宏 | FFmpeg 软解 → pipe | 兜底 |
+| 旧 CUDA | `-DVMAFX_ENABLE_CUDA` | FFmpeg 软解 → pipe，CUDA 预分配帧 | 零拷贝不可用时的 CUDA 回退 |
+| 零拷贝 CUDA | `-DVMAFX_ENABLE_CUDA -DVMAFX_ZEROCOPY_CUDA` | `h264_cuvid` / `hevc_cuvid` 硬解，设备帧直接导入 VMAFx | SDR + HDR 主力路径；HDR 设备侧转 ICtCp，并输出元数据报告 |
 
 零拷贝构建额外支持 `--decode cuda`；其他构建会拒绝该参数。零拷贝的帧生命周期、回退矩阵和验证数据见 [`docs/zero-copy.md`](../../docs/zero-copy.md)。
 
-HDR-VMAF 在 CUDA 构建下不再强制 CPU：10-bit 输入先在主机用 zimg 转成模型要求的 16-bit ICtCp，再上传到 CUDA 设备池，特征提取和 pooling 在 GPU 上执行。它不是零拷贝；HIP/SYCL 构建仍回退主机评分。
+HDR-VMAF 在 CUDA 构建下不再强制 CPU。CUDA 零拷贝路径在设备侧把 10-bit P010 PQ/BT.2020 转成模型要求的 16-bit ICtCp，并按模型显示尺寸缩放（4K → 1080 也在 GPU）；普通 CUDA 构建仍走“主机 zimg 转换 → 上传设备池”。HIP/SYCL 构建现在也启用 GPU 特征路径（`use_gpu = !gpu_off`），输入 10-bit 主机帧由 VMAFx 转成模型 target 后上传设备。
+
+CUDA 零拷贝路径还会逐帧解析 `AVFrame` 的 Dolby Vision RPU、HDR10+、mastering display、MaxCLL/MaxFALL，输出独立的 `metadata` 保真报告；它不改变 VMAF 分数。设计见 [`docs/hdr-metadata.md`](../../docs/hdr-metadata.md)。
 
 ## 依赖
 
@@ -51,4 +53,4 @@ g++ -std=c++17 -O2 -DNDEBUG `
 - stdout：每行一个 JSON 对象，`event` 为 `progress` 或 `result`
 - 退出码：0 成功；非 0 时 stderr 带错误信息
 - 支持的输入：SDR/HDR、8/10-bit、yuv420p/yuv420p10le；具体选项见 `main.cpp` 的参数解析
-- 结果字段：`backend`（`cuda` / `cpu`）、`decode`（`cuda` / `pipe`）、`device`、`pooled_metrics`
+- 结果字段：`backend`（`cuda` / `hip` / `sycl` / `cpu`）、`decode`（`cuda` / `pipe`）、`device`、`pooled_metrics`、`metadata`（CUDA 零拷贝有 `available=true`，其余为 `available=false`）
