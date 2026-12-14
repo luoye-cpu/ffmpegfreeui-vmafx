@@ -1,0 +1,23 @@
+VmafxBridge-Installer-7z 0.2.5
+构建日期：2026-12-15
+文件
+- VmafxBridge-Installer-7z.exe
+用法
+1. 退出 FFmpegFreeUI。
+2. 把 VmafxBridge-Installer-7z.exe 放到 FFmpegFreeUI.exe 同目录。
+3. 双击运行；静默安装可用 /quiet。
+安装器只写 Plugin\VmafxBridge.3fui.dll，已存在的 Plugin\VmafxBridge 目录会改名为 VmafxBridge.legacy-时间保留。
+内容
+- VmafxBridge 单文件插件 0.2.5，内嵌精简 runtime：CPU 评分器、NVIDIA CUDA 评分器、16 个 VMAF/HDR-VMAF 模型和运行库。
+- CUDA 评分器为静态链接 0.2.4，支持 --list-devices 设备枚举。
+- 首次评分自动释放到 %LOCALAPPDATA%\VmafxBridge\runtime-<构建ID>；该目录不可写时回退 %TEMP% 或宿主目录。
+- HDR 默认读取容器元数据：剥离 Dolby Vision RPU 和 HDR10+ 动态元数据后评基础 HDR10；允许 Dolby Vision profile 5。
+- 加速后端：无（CPU）、N卡（NVIDIA CUDA）、核显低负载（Intel 硬解 + CPU 计算）。A卡（AMD HIP）和 I卡（Intel SYCL）评分器不在本包内，选择时会提示未安装。
+验证
+- 隔离目录 /quiet 安装成功；安装出的 VmafxBridge.3fui.dll 为 8,378,368 字节，SHA256 A1EA6CF8A1A6AA039410A9D126845E65AFD4276CDFEB6211CAA156F87225044A。
+- 安装器运行后自删；旧 Plugin\VmafxBridge 目录改名为 VmafxBridge.legacy-时间，目录内文件保留。
+- CPU 后端 SDR 30 帧自评 mean=62.471751，逐帧 min=60.065463 / max=63.879266。
+- CUDA 后端同一素材 mean=62.471751，与 CPU 结果一致；--list-devices 正确枚举 RTX 4060 Laptop GPU（CUDA driver 13.5）。
+- HDR 30 帧（ui-ref-hdr/ui-dist-hdr，HEVC Main10 + PQ/BT.2020）mean=60.674668。
+- 10-bit 素材 mean=79.357316。
+- --hwaccel auto 在无 qsv/d3d11va 的环境下依次回退软解，分数与纯 CPU 相同。
