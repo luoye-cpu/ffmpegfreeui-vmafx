@@ -18,8 +18,12 @@
 | MinGW-w64 GCC 运行库 (`libgcc_s_seh-1.dll`, `libstdc++-6.dll`) | 评分器运行库 | GPL-3.0 + GCC Runtime Library Exception 3.1 | 可能随运行时包分发 |
 | MinGW-w64 `libwinpthread-1.dll` | 线程运行库 | MinGW-w64 许可证（以随附文本为准） | 可能随运行时包分发 |
 | FFmpeg | 解码/探测 | 用户提供的构建决定（可能是 LGPL/GPL） | 否；不随仓库分发 |
-| 7-Zip `7zr.exe` 26.04 | 解压内嵌运行时 | LGPL-2.1-or-later（7-Zip） | 是；随插件嵌入 |
-| AMD HIP SDK runtime (`amdhip64_7.dll`, `amd_comgr_3.dll`) | AMD HIP 评分器运行库 | AMD HIP SDK License | 是；随可选 HIP 后端分发 |
+| 7-Zip `7zr.exe` 26.04 | 解压内嵌运行时（0.2.5 及更早的 7z runtime） | LGPL-2.1-or-later（7-Zip） | 是；随旧版插件嵌入；0.2.6 的 zip runtime 不使用 |
+| AMD HIP SDK runtime (`amdhip64_7.dll`, `amd_comgr_3.dll`) | AMD HIP 评分器运行库 | AMD HIP SDK License | 是；随完整包的 `hip\` 分发 |
+| Intel oneAPI DPC++ runtime (`sycl9.dll`, `sycl-ls.exe`, `ur_*.dll`, `tbb12.dll`, `umf.dll`, `ze_loader.dll`) | Intel SYCL 评分器运行库 | Apache-2.0 WITH LLVM-exception | 是；随完整包的 `sycl\` 分发 |
+| Intel Compiler Runtime (`libmmd.dll`) | SYCL 运行库依赖 | Intel Simplified Software License | 是；随完整包的 `sycl\` 分发 |
+| Microsoft Visual C++ Runtime (`MSVCP140.dll`, `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`) | SYCL 运行库依赖 | Microsoft Visual C++ Redistributable 许可 | 是；随完整包的 `sycl\` 分发 |
+| hwloc (`libhwloc-15.dll`) | UMF 拓扑/内存库 | BSD-3-Clause | 是；随完整包的 `sycl\` 分发 |
 
 ## VMAFx / EUPL 说明
 
@@ -36,5 +40,11 @@ VMAFx 上游 `LICENSE` 为 **EUPL-1.2**。EUPL 1.2 的兼容许可证列表包�
 - `LICENSES/GPL-3.0-only.txt`
 - `LICENSES/EUPL-1.2.txt`
 - `LICENSES/BSD-2-Clause-Patent.txt`
+- `LICENSES/BSD-3-Clause.txt`
 - `LICENSES/GCC-Runtime-Library-Exception-3.1.txt`
 - `LICENSES/WTFPL.txt`
+- `LICENSES/Apache-2.0.txt`
+- `LICENSES/LLVM-exception.txt`
+- `LICENSES/Intel-Simplified-Software-License.txt`
+
+Microsoft Visual C++ Runtime 按 Microsoft Visual C++ Redistributable 许可随完整包分发；对应许可文本见 <https://visualstudio.microsoft.com/license-terms/>。
