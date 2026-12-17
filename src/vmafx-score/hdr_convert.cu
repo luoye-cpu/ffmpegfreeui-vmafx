@@ -12,19 +12,11 @@
 // resampler phase.  The 3-tap phase was derived from zimg's resize filter
 // (shift = -0.5 for a 2:1 chroma reduction); it is not a generic box filter.
 
-// NVRTC has no host headers; unsigned short is the 16-bit sample type.
+// PTX is generated offline; unsigned short is the 16-bit sample type.
+
+#include "hdr_sampling.h"
 
 namespace {
-
-__device__ __forceinline__ float clampf(float v, float lo, float hi)
-{
-    return v < lo ? lo : (v > hi ? hi : v);
-}
-
-__device__ __forceinline__ int clampi(int v, int lo, int hi)
-{
-    return v < lo ? lo : (v > hi ? hi : v);
-}
 
 // SMPTE ST 2084 EOTF: non-linear PQ signal -> cd/m^2.
 __device__ __forceinline__ float pq_eotf(float e)
@@ -91,60 +83,6 @@ __device__ __forceinline__ void yuv2020_to_ictcp(float y, float u, float v,
     ictcp_i = (2048.0f * lp + 2048.0f * mp) / 4096.0f;
     ictcp_ct = (6610.0f * lp - 13613.0f * mp + 7003.0f * sp) / 4096.0f;
     ictcp_cp = (17933.0f * lp - 17390.0f * mp - 543.0f * sp) / 4096.0f;
-}
-
-__device__ __forceinline__ float sample_plane(const unsigned short *p, int w, int h,
-                                              int stride_bytes, float luma_x, float luma_y)
-{
-    const int stride = stride_bytes / 2;
-
-    // luma_x/y are source-luma coordinates.  BT.2020 4:2:0 is horizontally
-    // co-sited and vertically centred: chroma x = luma x / 2, chroma y =
-    // (luma y + 0.5) / 2 - 0.5.  Do not use the destination coordinate here,
-    // otherwise 4K -> 1080 (and any other scale) samples the wrong chroma.
-    const float cx = luma_x * 0.5f;
-    const float cy = (luma_y + 0.5f) * 0.5f - 0.5f;
-
-    int x0 = (int)floorf(cx);
-    int y0 = (int)floorf(cy);
-    const float fx = cx - (float)x0;
-    const float fy = cy - (float)y0;
-
-    x0 = clampi(x0, 0, w - 1);
-    y0 = clampi(y0, 0, h - 1);
-    const int x1 = clampi(x0 + 1, 0, w - 1);
-    const int y1 = clampi(y0 + 1, 0, h - 1);
-
-    const float a = (float)(p[y0 * stride + x0]);
-    const float b = (float)(p[y0 * stride + x1]);
-    const float c = (float)(p[y1 * stride + x0]);
-    const float d = (float)(p[y1 * stride + x1]);
-
-    return (1.0f - fy) * ((1.0f - fx) * a + fx * b) +
-           fy * ((1.0f - fx) * c + fx * d);
-}
-
-__device__ __forceinline__ float sample_luma(const unsigned short *p, int w, int h,
-                                             int stride_bytes, float x, float y)
-{
-    const int stride = stride_bytes / 2;
-    int x0 = (int)floorf(x);
-    int y0 = (int)floorf(y);
-    const float fx = x - (float)x0;
-    const float fy = y - (float)y0;
-
-    x0 = clampi(x0, 0, w - 1);
-    y0 = clampi(y0, 0, h - 1);
-    const int x1 = clampi(x0 + 1, 0, w - 1);
-    const int y1 = clampi(y0 + 1, 0, h - 1);
-
-    const float a = (float)(p[y0 * stride + x0]);
-    const float b = (float)(p[y0 * stride + x1]);
-    const float c = (float)(p[y1 * stride + x0]);
-    const float d = (float)(p[y1 * stride + x1]);
-
-    return (1.0f - fy) * ((1.0f - fx) * a + fx * b) +
-           fy * ((1.0f - fx) * c + fx * d);
 }
 
 __device__ __forceinline__ unsigned short enc_luma(float v)

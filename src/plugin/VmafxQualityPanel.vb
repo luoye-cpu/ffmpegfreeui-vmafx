@@ -14,7 +14,9 @@ Public Class VmafxQualityPanel
     Public Sub New()
         SuspendLayout()
         Dock = DockStyle.Fill
-        BackColor = Color.FromArgb(24, 24, 24)
+        BackColor = Color.Transparent
+        ' Resolve the host theme at load time; the host assembly may not yet
+        ' be visible while the plugin control is being constructed.
         ForeColor = Color.Silver
         Margin = New Padding(0)
         Padding = New Padding(0)
@@ -35,14 +37,19 @@ Public Class VmafxQualityPanel
     Protected Overrides Sub OnLoad(e As EventArgs)
         MyBase.OnLoad(e)
         If _shown Then Return
-        _shown = True
         Try
-            Dim scale = DeviceDpi / 96.0R
-            _qualityForm.Dock = DockStyle.None
             _qualityForm.Location = Point.Empty
-            _qualityForm.Size = New Size(CInt(817 * scale), CInt(661 * scale))
+            _qualityForm.Dock = DockStyle.Fill
             _qualityForm.Show()
-        Catch
+            ' Apply once more after the child form has loaded so the host theme
+            ' can also update controls created during VmafxQualityForm_Load.
+            BridgeTheme.应用当前主题到窗体(_qualityForm)
+            _qualityForm.同步嵌入背景色()
+            ForeColor = BridgeTheme.获取当前主题前景色(Color.Silver)
+            Invalidate()
+            _shown = True
+        Catch ex As Exception
+            ScorerLog.Write("ERROR", "显示质量评测嵌入窗体失败", ex, "VmafxQualityPanel")
         End Try
     End Sub
 

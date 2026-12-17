@@ -17,11 +17,20 @@ jobs:
         with:
           dotnet-version: 11.0.x
 
-      - name: Clone LakeUI 5.506
+      - name: Checkout pinned LakeUI
         shell: pwsh
         run: |
+          [xml]$buildProps = Get-Content -Raw Directory.Build.props
+          $lakeUiVersion = $buildProps.SelectSingleNode('/Project/PropertyGroup/LakeUIVersion').InnerText
+          $lakeUiCommit = $buildProps.SelectSingleNode('/Project/PropertyGroup/LakeUICommit').InnerText
           git clone https://github.com/Lake1059/LakeUI.git external/LakeUI
-          git -C external/LakeUI checkout 6a1d806a1bcb5cfd99ace5b8450b42cf077b7823
+          git -C external/LakeUI checkout --detach $lakeUiCommit
+          $actualCommit = git -C external/LakeUI rev-parse HEAD
+          if ($actualCommit -ne $lakeUiCommit) { throw "LakeUI commit mismatch: expected $lakeUiCommit, got $actualCommit" }
+          [xml]$lakeUiProject = Get-Content -Raw external/LakeUI/LakeUI/LakeUI.vbproj
+          $actualVersion = $lakeUiProject.SelectSingleNode('/Project/PropertyGroup/Version').InnerText
+          if ($actualVersion -ne $lakeUiVersion) { throw "LakeUI version mismatch: expected $lakeUiVersion, got $actualVersion" }
+          Write-Host "Using LakeUI $actualVersion ($actualCommit)"
 
       - name: Build plugin and installer
         shell: pwsh

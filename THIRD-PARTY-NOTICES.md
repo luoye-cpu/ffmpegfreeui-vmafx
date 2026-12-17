@@ -10,8 +10,8 @@
 
 | 组件 | 用途 | 许可证 | 是否随 Release 分发 |
 | --- | --- | --- | --- |
-| FFmpegFreeUI 6.6.5 | 宿主；插件只通过公开注入回调接入 | MIT | 否；用户自行安装 |
-| LakeUI 5.506 | 插件页控件库 | GPL-3.0 | 不单独分发；由宿主/构建环境提供 |
+| FFmpegFreeUI 6.6.10 / 6.6.11 | 宿主；插件只通过公开注入回调接入 | MIT | 否；用户自行安装 |
+| LakeUI 5.501 | 插件页控件库；构建依赖与 FFmpegFreeUI 6.6.11 源码声明的 NuGet fallback 同步 | GPL-3.0 | 不单独分发；由宿主/构建环境提供 |
 | VMAFx (`VMAFx/vmafx`) | `libvmafx`、评分器上游 | EUPL-1.2 | 可能随运行时包分发 |
 | Netflix VMAF | `libvmaf`、VMAF/HDR-VMAF 模型 | BSD-2-Clause-Patent | 可能随运行时包/模型分发 |
 | zimg | 缩放/色彩转换 | WTFPL | 可能随运行时包分发 |

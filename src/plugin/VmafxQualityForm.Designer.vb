@@ -673,7 +673,7 @@ Partial Class VmafxQualityForm
         HtmlColorLabel9.TabIndex = 0
         HtmlColorLabel9.Text = "<span style=""font-size:11; color:Silver"">选择 VMAF 模型</span>"
         HtmlColorLabel9.TextAlign = LakeUI.HtmlColorLabel.TextAlignEnum.BottomLeft
-        HtmlColorLabel9.ToolTipText = "模型按 V1/V0、4K、观看距离、HFR、HDR、CUDA 分类显示。带 CUDA 胶囊的条目使用 libvmaf_cuda；当前 VMAF v1 的部分特征尚无 CUDA 实现，因此仅对兼容的 v0 NEG 模型提供 CUDA 条目。"
+        HtmlColorLabel9.ToolTipText = "模型按 V1/V0、分辨率档位、观看距离、HFR 与 HDR 分类。建议选择 AUTO，由参考视频的分辨率、帧率和 HDR 标记选择已检测模型；评分后端在顶部单独选择。"
         ' 
         ' HtmlColorLabel7
         ' 
@@ -978,7 +978,6 @@ Partial Class VmafxQualityForm
         ' 
         AutoScaleDimensions = New SizeF(96F, 96F)
         AutoScaleMode = AutoScaleMode.Dpi
-        BackColor = Color.FromArgb(CByte(24), CByte(24), CByte(24))
         ClientSize = New Size(817, 661)
         Controls.Add(ModernPanel1)
         Font = New Font("Microsoft YaHei UI", 10F)

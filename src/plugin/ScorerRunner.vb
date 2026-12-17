@@ -6,6 +6,7 @@ Imports System.Text
 Imports System.Text.Json
 Imports System.Text.RegularExpressions
 Imports System.Threading.Tasks
+Imports System.Runtime.InteropServices
 
 Public Class ModelInfo
     Public Property Name As String
@@ -25,13 +26,15 @@ Public Class ModelInfo
         End Get
     End Property
 
+    Private Shared ReadOnly EmptyVersion As New Version(0, 0, 0)
+
     Public ReadOnly Property ParsedVersion As Version
         Get
             Dim match = Regex.Match(If(Name, ""), "(?:^|_)v(?<version>\d+\.\d+\.\d+)",
                                     RegexOptions.IgnoreCase Or RegexOptions.CultureInvariant)
             Dim value As Version = Nothing
             If match.Success AndAlso Version.TryParse(match.Groups("version").Value, value) Then Return value
-            Return New Version(0, 0, 0)
+            Return EmptyVersion
         End Get
     End Property
 
@@ -181,6 +184,7 @@ Public Class GpuDeviceInfo
     Public Property Name As String
     Public Property MemoryBytes As Long
     Public Property Runtime As String
+    Public Property IsLegacyDefault As Boolean
 
     Public ReadOnly Property DisplayText As String
         Get
@@ -219,7 +223,9 @@ Public Class ScorerRun
     Private _cancelled As Boolean
     Private _completedRaised As Boolean
     Private Shared ReadOnly _assetRootLock As New Object()
+    Private Shared ReadOnly _cudaScorerSelectionLock As New Object()
     Private Shared _assetRoot As String
+    Private Shared _cudaScorerSelection As String
 
     Public Shared ReadOnly Property AssetRoot As String
         Get
@@ -242,6 +248,24 @@ Public Class ScorerRun
     Public Const BackendCuda As String = "cuda"
     Public Const BackendSycl As String = "sycl"
     Public Const BackendHip As String = "hip"
+    Public Const BackendIntelLowLoad As String = "intel-low-load"
+    Private Shared ReadOnly LegacyDeviceScorers As New System.Collections.Concurrent.ConcurrentDictionary(Of String, Boolean)(StringComparer.OrdinalIgnoreCase)
+
+    Private Shared Function SelectedCudaScorerPath() As String
+        SyncLock _cudaScorerSelectionLock
+            If Not String.IsNullOrWhiteSpace(_cudaScorerSelection) AndAlso File.Exists(_cudaScorerSelection) Then
+                Return _cudaScorerSelection
+            End If
+            _cudaScorerSelection = Nothing
+        End SyncLock
+        Return ""
+    End Function
+
+    Private Shared Sub SelectCudaScorer(scorerPath As String)
+        SyncLock _cudaScorerSelectionLock
+            _cudaScorerSelection = If(String.IsNullOrWhiteSpace(scorerPath), Nothing, scorerPath)
+        End SyncLock
+    End Sub
 
     Public Shared ReadOnly Property ZeroCopyScorerPath As String
         Get
@@ -261,12 +285,6 @@ Public Class ScorerRun
         End Get
     End Property
 
-    Public Shared ReadOnly Property SyclLsPath As String
-        Get
-            Return Path.Combine(AssetRoot, "sycl", "sycl-ls.exe")
-        End Get
-    End Property
-
     Public Shared ReadOnly Property HipScorerPath As String
         Get
             Return Path.Combine(AssetRoot, "hip", "vmafx-score-hip.exe")
@@ -275,6 +293,8 @@ Public Class ScorerRun
 
     Public Shared ReadOnly Property CudaScorerPath As String
         Get
+            Dim selected = SelectedCudaScorerPath()
+            If selected <> "" Then Return selected
             If ZeroCopyScorerReady() Then Return ZeroCopyScorerPath
             Return LegacyCudaScorerPath
         End Get
@@ -286,8 +306,17 @@ Public Class ScorerRun
                 Dim p = CudaScorerPath
                 Dim dll = Path.Combine(Path.GetDirectoryName(p), "libvmafx-1.dll")
                 Dim zimg = Path.Combine(Path.GetDirectoryName(p), "libzimg-2.dll")
-                Return File.Exists(p) AndAlso File.Exists(dll) AndAlso File.Exists(zimg)
-            Catch
+                Dim ok = File.Exists(p) AndAlso File.Exists(dll) AndAlso File.Exists(zimg)
+                If Not ok Then
+                    Dim missing As New List(Of String)()
+                    If Not File.Exists(p) Then missing.Add("vmafx-score-cuda.exe(零拷贝/传统 CUDA 评分器)")
+                    If Not File.Exists(dll) Then missing.Add("libvmafx-1.dll")
+                    If Not File.Exists(zimg) Then missing.Add("libzimg-2.dll")
+                    WriteScorerLog("WARN", "CUDA 评分器不可用，缺少: " & String.Join("; ", missing) & " (路径=" & p & ")")
+                End If
+                Return ok
+            Catch ex As Exception
+                WriteScorerLog("WARN", "CudaScorerAvailable 检查失败", ex)
                 Return False
             End Try
         End Get
@@ -324,6 +353,8 @@ Public Class ScorerRun
                 Return SyclScorerAvailable
             Case BackendHip
                 Return HipScorerAvailable
+            Case BackendIntelLowLoad
+                Return File.Exists(ScorerPath)
             Case BackendCpu, BackendAuto
                 Return True
             Case Else
@@ -335,10 +366,19 @@ Public Class ScorerRun
         Get
             Try
                 Dim folder = Path.GetDirectoryName(ZeroCopyScorerPath)
-                Return File.Exists(ZeroCopyScorerPath) AndAlso
+                Dim ok = File.Exists(ZeroCopyScorerPath) AndAlso
                        File.Exists(Path.Combine(folder, "libvmafx-1.dll")) AndAlso
                        File.Exists(Path.Combine(folder, "libzimg-2.dll"))
-            Catch
+                If Not ok Then
+                    Dim missing As New List(Of String)()
+                    If Not File.Exists(ZeroCopyScorerPath) Then missing.Add("cuda\vmafx-score-cuda-zc.exe(零拷贝评分器)")
+                    If Not File.Exists(Path.Combine(folder, "libvmafx-1.dll")) Then missing.Add("libvmafx-1.dll")
+                    If Not File.Exists(Path.Combine(folder, "libzimg-2.dll")) Then missing.Add("libzimg-2.dll")
+                    WriteScorerLog("WARN", "CUDA 零拷贝评分器不可用，缺少: " & String.Join("; ", missing) & " (目录=" & folder & ")，将回退传统 CUDA/CPU 评分")
+                End If
+                Return ok
+            Catch ex As Exception
+                WriteScorerLog("WARN", "ZeroCopyScorerAvailable 检查失败", ex)
                 Return False
             End Try
         End Get
@@ -347,10 +387,10 @@ Public Class ScorerRun
     Private Shared Function ZeroCopyScorerReady() As Boolean
         ' The scorer itself is the only reliable gate here.  The FFmpeg DLL
         ' folder may be resolved through the host, a PATH entry, or a custom
-        ' VMAFX_FFMPEG path, so checking avcodec-63.dll here used to disable
-        ' zero-copy even when the runtime could load it.  The cuda-info probe
-        ' in CheckBackend() is authoritative: if the DLLs are missing the
-        ' probe fails and the normal CUDA/CPU fallback takes over.
+        ' VMAFX_FFMPEG path, so checking avcodec-63.dll here can disable
+        ' zero-copy even when the runtime can load it. The CUDA device probe is
+        ' authoritative; if the zero-copy scorer cannot start, device probing
+        ' retries the legacy CUDA scorer instead of leaving CUDA unusable.
         Return ZeroCopyScorerAvailable
     End Function
 
@@ -362,7 +402,7 @@ Public Class ScorerRun
                 Return SyclScorerPath
             Case BackendHip
                 Return HipScorerPath
-            Case BackendCpu
+            Case BackendCpu, BackendIntelLowLoad
                 Return ScorerPath
             Case BackendAuto
                 If CudaScorerAvailable Then Return CudaScorerPath
@@ -380,16 +420,14 @@ Public Class ScorerRun
     ''' </summary>
     Public Shared Function ScoringScorerPathFor(backend As String) As String
         If String.Equals(If(backend, "").Trim(), BackendCuda, StringComparison.OrdinalIgnoreCase) Then
-            If ZeroCopyScorerReady() Then Return ZeroCopyScorerPath
-            If File.Exists(LegacyCudaScorerPath) Then Return LegacyCudaScorerPath
+            Return CudaScorerPath
         End If
         Return ScorerPathFor(backend)
     End Function
 
     Public Shared Function DeviceProbeScorerPath(backend As String) As String
         If String.Equals(If(backend, "").Trim(), BackendCuda, StringComparison.OrdinalIgnoreCase) Then
-            If ZeroCopyScorerReady() Then Return ZeroCopyScorerPath
-            If File.Exists(LegacyCudaScorerPath) Then Return LegacyCudaScorerPath
+            Return CudaScorerPath
         End If
         Return ScorerPathFor(backend)
     End Function
@@ -402,6 +440,8 @@ Public Class ScorerRun
                 Return "A卡（AMD HIP）"
             Case BackendSycl
                 Return "I卡（Intel SYCL）"
+            Case BackendIntelLowLoad
+                Return "核显低负载（Intel 硬解 + CPU 计算）"
             Case BackendCpu, BackendAuto, ""
                 Return "无（CPU）"
             Case Else
@@ -413,54 +453,32 @@ Public Class ScorerRun
         errorText = ""
         Dim kind = If(backend, "").Trim().ToLowerInvariant()
         Dim result As New List(Of GpuDeviceInfo)()
-        If kind = BackendCpu OrElse kind = BackendAuto OrElse kind = "" Then
-            result.Add(New GpuDeviceInfo With {.Index = 0, .Name = "CPU"})
+        If kind = BackendCpu OrElse kind = BackendAuto OrElse kind = BackendIntelLowLoad OrElse kind = "" Then
+            result.Add(New GpuDeviceInfo With {.Index = 0, .Name = If(kind = BackendIntelLowLoad, "自动解码：QSV → D3D11VA → 软件；CPU 评分", "CPU")})
             Return result
         End If
+        If kind = BackendCuda Then Return ListCudaDevices(errorText)
         If Not BackendScorerAvailable(kind) Then
             errorText = "未安装 " & BackendDisplayName(kind) & " 评分器"
             Return result
         End If
         Try
             Dim scorer = DeviceProbeScorerPath(kind)
+            LegacyDeviceScorers(scorer) = False
             Dim stderrText As String = ""
             Dim json = RunCaptureAt(scorer, {"--list-devices"}, stderrText)
-            If String.IsNullOrWhiteSpace(json) Then
-                errorText = "评分器未返回设备列表；stderr=" & stderrText
+            If kind = BackendSycl AndAlso IsLegacyDeviceListUnsupported(json, stderrText) Then
+                Dim device As String = ""
+                If CheckLegacyDefaultDevice(scorer, kind, device, errorText) Then
+                    LegacyDeviceScorers(scorer) = True
+                    result.Add(New GpuDeviceInfo With {
+                        .Index = 0, .Name = device & "（旧版兼容：仅默认设备，请更新评分器以选卡）",
+                        .Runtime = "legacy-default", .IsLegacyDefault = True
+                    })
+                End If
                 Return result
             End If
-            Using doc = JsonDocument.Parse(json.Trim())
-                Dim root = doc.RootElement
-                Dim devices As JsonElement
-                If root.TryGetProperty("devices", devices) AndAlso devices.ValueKind = JsonValueKind.Array Then
-                    For Each item In devices.EnumerateArray()
-                        Dim info As New GpuDeviceInfo()
-                        Dim value As JsonElement
-                        If item.TryGetProperty("index", value) AndAlso value.ValueKind = JsonValueKind.Number Then
-                            info.Index = value.GetInt32()
-                        End If
-                        info.Name = GetString(item, "name")
-                        info.Runtime = GetString(item, "runtime")
-                        If item.TryGetProperty("memory", value) AndAlso value.ValueKind = JsonValueKind.Number Then
-                            info.MemoryBytes = value.GetInt64()
-                        End If
-                        If String.IsNullOrWhiteSpace(info.Name) Then info.Name = "设备 " & info.Index.ToString(CultureInfo.InvariantCulture)
-                        result.Add(info)
-                    Next
-                End If
-                Dim err As JsonElement
-                If root.TryGetProperty("error", err) AndAlso err.ValueKind = JsonValueKind.String Then
-                    errorText = err.GetString()
-                End If
-            End Using
-            result.Sort(Function(a, b) a.Index.CompareTo(b.Index))
-            If result.Count = 0 AndAlso kind = BackendSycl AndAlso File.Exists(SyclLsPath) Then
-                Dim fallback = ListSyclDevicesViaTool()
-                If fallback.Count > 0 Then
-                    result = fallback
-                    errorText = ""
-                End If
-            End If
+            result = ParseDeviceList(json, errorText)
             If result.Count = 0 AndAlso String.IsNullOrWhiteSpace(errorText) Then
                 errorText = BackendDisplayName(kind) & " 未检测到可用设备"
             End If
@@ -470,42 +488,106 @@ Public Class ScorerRun
         Return result
     End Function
 
-    ''' <summary>
-    ''' SYCL 评分器没有内置设备枚举时，用同目录的 sycl-ls 读取 Level Zero 设备。
-    ''' </summary>
-    Private Shared Function ListSyclDevicesViaTool() As List(Of GpuDeviceInfo)
+    Private Shared Function CudaScorerCandidates() As List(Of String)
+        Dim result As New List(Of String)()
+        If ZeroCopyScorerReady() Then result.Add(ZeroCopyScorerPath)
+        If File.Exists(LegacyCudaScorerPath) AndAlso
+           Not result.Any(Function(path) String.Equals(path, LegacyCudaScorerPath, StringComparison.OrdinalIgnoreCase)) Then
+            result.Add(LegacyCudaScorerPath)
+        End If
+        Return result
+    End Function
+
+    Private Shared Function ListCudaDevices(ByRef errorText As String) As List(Of GpuDeviceInfo)
+        errorText = ""
         Dim result As New List(Of GpuDeviceInfo)()
-        Try
-            Dim psi As New ProcessStartInfo(SyclLsPath) With {
-                .UseShellExecute = False,
-                .RedirectStandardOutput = True,
-                .RedirectStandardError = True,
-                .CreateNoWindow = True,
-                .StandardOutputEncoding = Text.Encoding.UTF8,
-                .StandardErrorEncoding = Text.Encoding.UTF8
-            }
-            psi.ArgumentList.Add("--verbose")
-            ConfigureScorerEnvironment(psi, SyclScorerPath)
-            Using process As Process = Process.Start(psi)
-                Dim stdout = process.StandardOutput.ReadToEnd()
-                process.WaitForExit(15000)
-                For Each line In stdout.Split({vbCrLf, vbLf}, StringSplitOptions.RemoveEmptyEntries)
-                    Dim match = Regex.Match(line, "^\[level_zero:gpu\]\[level_zero:(?<index>\d+)\]\s*(?<name>.+)$")
-                    If Not match.Success Then Continue For
+        Dim candidates = CudaScorerCandidates()
+        If candidates.Count = 0 Then
+            errorText = "未安装 N卡（NVIDIA CUDA）评分器"
+            Return result
+        End If
+
+        Dim lastError = ""
+        For Each scorer In candidates
+            Try
+                Dim stderrText As String = ""
+                Dim json = RunCaptureAt(scorer, {"--list-devices"}, stderrText)
+                If IsLegacyDeviceListUnsupported(json, stderrText) Then
+                    Dim device As String = ""
+                    If CheckLegacyDefaultDevice(scorer, BackendCuda, device, lastError) Then
+                        SelectCudaScorer(scorer)
+                        result.Add(New GpuDeviceInfo With {
+                            .Index = 0, .Name = device & "（旧版兼容：仅默认设备）",
+                            .Runtime = "legacy-default", .IsLegacyDefault = True
+                        })
+                        Return result
+                    End If
+                    Continue For
+                End If
+
+                Dim parseError = ""
+                Dim devices = ParseDeviceList(json.Trim(), parseError)
+                If devices.Count > 0 Then
+                    SelectCudaScorer(scorer)
+                    If String.Equals(scorer, LegacyCudaScorerPath, StringComparison.OrdinalIgnoreCase) AndAlso
+                       candidates.Any(Function(path) String.Equals(path, ZeroCopyScorerPath, StringComparison.OrdinalIgnoreCase)) Then
+                        WriteScorerLog("WARN", "CUDA 零拷贝评分器探测失败，改用传统 CUDA 评分器：" & scorer)
+                    End If
+                    Return devices
+                End If
+                lastError = If(parseError <> "", parseError, If(String.IsNullOrWhiteSpace(stderrText), "CUDA 未检测到可用设备", stderrText.Trim()))
+            Catch ex As Exception
+                lastError = ex.Message
+                WriteScorerLog("WARN", "CUDA 评分器设备探测失败：" & scorer, ex)
+            End Try
+        Next
+
+        errorText = If(String.IsNullOrWhiteSpace(lastError), "NVIDIA CUDA 未检测到可用设备", lastError)
+        Return result
+    End Function
+
+    Public Shared Function ParseDeviceList(json As String, ByRef errorText As String) As List(Of GpuDeviceInfo)
+        Dim result As New List(Of GpuDeviceInfo)()
+        errorText = ""
+        Using doc = JsonDocument.Parse(json)
+            Dim root = doc.RootElement
+            errorText = GetString(root, "error")
+            If errorText = "" Then errorText = GetString(root, "message")
+            Dim devices As JsonElement
+            If root.TryGetProperty("devices", devices) AndAlso devices.ValueKind = JsonValueKind.Array Then
+                For Each item In devices.EnumerateArray()
+                    Dim value As JsonElement
                     Dim index As Integer
-                    If Not Integer.TryParse(match.Groups("index").Value, index) Then Continue For
+                    If Not item.TryGetProperty("index", value) OrElse value.ValueKind <> JsonValueKind.Number OrElse
+                       Not value.TryGetInt32(index) OrElse index < 0 Then Continue For
                     If result.Any(Function(d) d.Index = index) Then Continue For
-                    result.Add(New GpuDeviceInfo With {
-                        .Index = index,
-                        .Name = match.Groups("name").Value.Trim(),
-                        .Runtime = "level_zero"
-                    })
+                    Dim info As New GpuDeviceInfo With {.Index = index, .Name = GetString(item, "name"), .Runtime = GetString(item, "runtime")}
+                    If item.TryGetProperty("memory", value) AndAlso value.ValueKind = JsonValueKind.Number Then
+                        Dim memory As Long
+                        If value.TryGetInt64(memory) Then info.MemoryBytes = Math.Max(0L, memory)
+                    End If
+                    If String.IsNullOrWhiteSpace(info.Name) Then info.Name = "设备 " & index.ToString(CultureInfo.InvariantCulture)
+                    result.Add(info)
                 Next
-            End Using
-        Catch
-        End Try
+            ElseIf errorText = "" Then
+                errorText = "评分器未返回有效设备列表，请更新评分运行库。"
+            End If
+        End Using
         result.Sort(Function(a, b) a.Index.CompareTo(b.Index))
         Return result
+    End Function
+
+    Public Shared Function IsLegacyDeviceListUnsupported(stdout As String, stderr As String) As Boolean
+        Dim text = (If(stdout, "") & vbLf & If(stderr, "")).ToLowerInvariant()
+        Return text.Contains("unknown mode") OrElse
+               (text.Contains("--list-devices") AndAlso (text.Contains("unknown option") OrElse text.Contains("unrecognized")))
+    End Function
+
+    Public Shared Function UsesLegacyDeviceSelection(backend As String) As Boolean
+        Dim scorer = ScoringScorerPathFor(backend)
+        If backend = BackendCuda Then Return Not String.Equals(scorer, ZeroCopyScorerPath, StringComparison.OrdinalIgnoreCase)
+        Dim legacy As Boolean
+        Return LegacyDeviceScorers.TryGetValue(scorer, legacy) AndAlso legacy
     End Function
 
     Public Shared Function ListModels(ByRef errorText As String) As List(Of ScorerModelInfo)
@@ -595,6 +677,12 @@ Public Class ScorerRun
 
     Public Shared ReadOnly Property FfprobePath As String
         Get
+            Dim env = Environment.GetEnvironmentVariable("VMAFX_FFPROBE")
+            If Not String.IsNullOrWhiteSpace(env) Then
+                Dim overridePath = ResolveExecutablePath(env)
+                If overridePath <> "" Then Return overridePath
+            End If
+
             Dim ff = FfmpegPath
             If Not String.IsNullOrEmpty(ff) Then
                 Dim folder = Path.GetDirectoryName(ff)
@@ -603,8 +691,10 @@ Public Class ScorerRun
                     If File.Exists(probe) Then Return probe
                 End If
             End If
-            Dim env = Environment.GetEnvironmentVariable("VMAFX_FFPROBE")
-            If Not String.IsNullOrEmpty(env) AndAlso File.Exists(env) Then Return env
+
+            ' If the selected host FFmpeg does not have a sibling probe, ask the same host API.
+            Dim hostProbe = FindHostFfprobe()
+            If hostProbe <> "" Then Return hostProbe
             Return "ffprobe.exe"
         End Get
     End Property
@@ -630,12 +720,14 @@ Public Class ScorerRun
                 candidates.Add(Path.Combine(asmDir, "VmafxBridge"))
                 candidates.Add(asmDir)
             End If
-        Catch
+        Catch ex As Exception
+            WriteScorerLog("WARN", "FindAssetRoot 读取程序集目录失败", ex)
         End Try
         For Each folder In candidates
             Try
                 If File.Exists(Path.Combine(folder, "vmafx-score.exe")) Then Return folder
-            Catch
+            Catch ex As Exception
+                WriteScorerLog("DEBUG", "FindAssetRoot 检查候选文件夹跳过: " & folder, ex)
             End Try
         Next
 
@@ -646,7 +738,8 @@ Public Class ScorerRun
         For Each folder In candidates
             Try
                 If Directory.Exists(folder) Then Return folder
-            Catch
+            Catch ex As Exception
+                WriteScorerLog("DEBUG", "FindAssetRoot 检查目录存在跳过: " & folder, ex)
             End Try
         Next
         Return candidates(0)
@@ -672,21 +765,23 @@ Public Class ScorerRun
             Dim buildId = asm.ManifestModule.ModuleVersionId.ToString("N")
             Using memory As New MemoryStream()
                 stream.CopyTo(memory)
-                Dim bases As New List(Of String) From {
-                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VmafxBridge"),
-                    Path.Combine(Path.GetTempPath(), "VmafxBridge")
-                }
-                Try
-                    bases.Add(Path.Combine(AppContext.BaseDirectory, "VmafxBridge-runtime"))
-                Catch
-                End Try
-                Try
-                    Dim asmDir = Path.GetDirectoryName(asm.Location)
-                    If Not String.IsNullOrEmpty(asmDir) Then
-                        bases.Add(Path.Combine(asmDir, "VmafxBridge-runtime"))
-                    End If
-                Catch
-                End Try
+                Dim bases As New List(Of String) From {BridgePaths.DataDirectory}
+                If Not BridgePaths.IsPortableMode Then bases.Add(Path.Combine(Path.GetTempPath(), "VmafxBridge"))
+                If Not BridgePaths.IsPortableMode Then
+                    Try
+                        bases.Add(Path.Combine(AppContext.BaseDirectory, "VmafxBridge-runtime"))
+                    Catch ex As Exception
+                        WriteScorerLog("DEBUG", "ExtractEmbeddedRuntime 添加 AppContext 基目录失败", ex)
+                    End Try
+                    Try
+                        Dim asmDir = Path.GetDirectoryName(asm.Location)
+                        If Not String.IsNullOrEmpty(asmDir) Then
+                            bases.Add(Path.Combine(asmDir, "VmafxBridge-runtime"))
+                        End If
+                    Catch ex As Exception
+                        WriteScorerLog("DEBUG", "ExtractEmbeddedRuntime 添加程序集目录失败", ex)
+                    End Try
+                End If
 
                 For Each baseDir In bases
                     Dim extracted = TryExtractRuntime(memory, baseDir, buildId)
@@ -708,21 +803,23 @@ Public Class ScorerRun
         End Using
 
         Dim buildId = asm.ManifestModule.ModuleVersionId.ToString("N")
-        Dim bases As New List(Of String) From {
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VmafxBridge"),
-            Path.Combine(Path.GetTempPath(), "VmafxBridge")
-        }
-        Try
-            bases.Add(Path.Combine(AppContext.BaseDirectory, "VmafxBridge-runtime"))
-        Catch
-        End Try
-        Try
-            Dim asmDir = Path.GetDirectoryName(asm.Location)
-            If Not String.IsNullOrEmpty(asmDir) Then
-                bases.Add(Path.Combine(asmDir, "VmafxBridge-runtime"))
-            End If
-        Catch
-        End Try
+        Dim bases As New List(Of String) From {BridgePaths.DataDirectory}
+        If Not BridgePaths.IsPortableMode Then
+            bases.Add(Path.Combine(Path.GetTempPath(), "VmafxBridge"))
+            Try
+                bases.Add(Path.Combine(AppContext.BaseDirectory, "VmafxBridge-runtime"))
+            Catch ex As Exception
+                WriteScorerLog("DEBUG", "ExtractEmbeddedRuntime7z 添加 AppContext 基目录失败", ex)
+            End Try
+            Try
+                Dim asmDir = Path.GetDirectoryName(asm.Location)
+                If Not String.IsNullOrEmpty(asmDir) Then
+                    bases.Add(Path.Combine(asmDir, "VmafxBridge-runtime"))
+                End If
+            Catch ex As Exception
+                WriteScorerLog("DEBUG", "ExtractEmbeddedRuntime7z 添加程序集目录失败", ex)
+            End Try
+        End If
 
         For Each baseDir In bases
             Dim extracted = TryExtractRuntime7z(archiveBytes, toolBytes, baseDir, buildId)
@@ -765,11 +862,13 @@ Public Class ScorerRun
                 If Not process.WaitForExit(120000) Then
                     Try
                         process.Kill()
-                    Catch
+                    Catch ex As Exception
+                        WriteScorerLog("DEBUG", "TryExtractRuntime7z 杀掉超时 7zr 进程失败", ex)
                     End Try
                     Try
                         process.WaitForExit(5000)
-                    Catch
+                    Catch ex As Exception
+                        WriteScorerLog("DEBUG", "TryExtractRuntime7z 等待 7zr 退出失败", ex)
                     End Try
                     Return ""
                 End If
@@ -827,7 +926,8 @@ Public Class ScorerRun
             If Directory.Exists(root) Then
                 Try
                     Directory.Delete(root, True)
-                Catch
+                Catch ex As Exception
+                    WriteScorerLog("DEBUG", "TryExtractRuntime 删除旧根目录失败", ex)
                 End Try
             End If
             Try
@@ -837,29 +937,75 @@ Public Class ScorerRun
                 If Not File.Exists(scorer) Then Return ""
             End Try
             Return root
-        Catch
+        Catch ex As Exception
+            WriteScorerLog("WARN", "TryExtractRuntime 提取失败: " & baseDir, ex)
             Return ""
         Finally
             Try
                 If Directory.Exists(temp) Then Directory.Delete(temp, True)
-            Catch
+            Catch ex As Exception
+                WriteScorerLog("DEBUG", "TryExtractRuntime 清理 temp 目录失败: " & temp, ex)
             End Try
         End Try
     End Function
 
     Private Shared Function FindFfmpeg() As String
+        ' 级别 1: 环境变量 VMAFX_FFMPEG
         Dim env = Environment.GetEnvironmentVariable("VMAFX_FFMPEG")
-        If Not String.IsNullOrEmpty(env) AndAlso File.Exists(env) Then Return env
+        If Not String.IsNullOrEmpty(env) AndAlso File.Exists(env) Then
+            WriteScorerLog("INFO", "FindFfmpeg 级别1 环境变量: " & env & " 结果=找到")
+            Return env
+        ElseIf Not String.IsNullOrEmpty(env) Then
+            WriteScorerLog("INFO", "FindFfmpeg 级别1 环境变量: " & env & " 结果=未找到(文件不存在)")
+        End If
 
+        ' 级别 2: 宿主版本管理/替代进程配置。6.6.11 exposes this API on 设置_v6.
         Dim hostFfmpeg = FindHostFfmpeg()
-        If hostFfmpeg <> "" Then Return hostFfmpeg
+        If hostFfmpeg <> "" Then
+            WriteScorerLog("INFO", "FindFfmpeg 级别2 宿主配置: " & hostFfmpeg & " 结果=找到")
+            Return hostFfmpeg
+        Else
+            WriteScorerLog("INFO", "FindFfmpeg 级别2 宿主配置: 结果=未找到")
+        End If
 
-        Dim candidates As New List(Of String)
-        candidates.Add(Path.Combine(AssetRoot, "ffmpeg.exe"))
-        candidates.Add(Path.Combine(AppContext.BaseDirectory, "ffmpeg.exe"))
-        For Each p In candidates
-            If File.Exists(p) Then Return p
-        Next
+        ' 级别 3: 运行时目录 ffmpeg.exe
+        Dim runtimeFfmpeg = Path.Combine(AssetRoot, "ffmpeg.exe")
+        If File.Exists(runtimeFfmpeg) Then
+            WriteScorerLog("INFO", "FindFfmpeg 级别3 运行时目录: " & runtimeFfmpeg & " 结果=找到")
+            Return runtimeFfmpeg
+        Else
+            WriteScorerLog("INFO", "FindFfmpeg 级别3 运行时目录: " & runtimeFfmpeg & " 结果=未找到")
+        End If
+
+        ' 级别 4: 插件目录 ffmpeg.exe
+        Dim pluginDirectory = Path.GetDirectoryName(GetType(ScorerRun).Assembly.Location)
+        If String.IsNullOrWhiteSpace(pluginDirectory) Then pluginDirectory = AppContext.BaseDirectory
+        Dim pluginFfmpeg = Path.Combine(pluginDirectory, "ffmpeg.exe")
+        If File.Exists(pluginFfmpeg) Then
+            WriteScorerLog("INFO", "FindFfmpeg 级别4 插件目录: " & pluginFfmpeg & " 结果=找到")
+            Return pluginFfmpeg
+        Else
+            WriteScorerLog("INFO", "FindFfmpeg 级别4 插件目录: " & pluginFfmpeg & " 结果=未找到")
+        End If
+
+        ' 级别 5: PATH 环境变量逐目录查找 ffmpeg.exe
+        Dim pathText = Environment.GetEnvironmentVariable("PATH")
+        If Not String.IsNullOrEmpty(pathText) Then
+            For Each folder In pathText.Split(Path.PathSeparator)
+                Try
+                    Dim candidate = Path.Combine(folder.Trim(), "ffmpeg.exe")
+                    If File.Exists(candidate) Then
+                        WriteScorerLog("INFO", "FindFfmpeg 级别5 PATH: " & candidate & " 结果=找到")
+                        Return candidate
+                    End If
+                Catch ex As Exception
+                    WriteScorerLog("DEBUG", "FindFfmpeg PATH 检查跳过: " & folder, ex)
+                End Try
+            Next
+        End If
+
+        ' 级别 6: 退回 "ffmpeg.exe"（依赖 PATH）
+        WriteScorerLog("INFO", "FindFfmpeg 级别6 退回: ffmpeg.exe (依赖 PATH)")
         Return "ffmpeg.exe"
     End Function
 
@@ -871,14 +1017,26 @@ Public Class ScorerRun
                 Try
                     hostType = asm.GetType("FFmpegFreeUI.设置_v6")
                     If hostType IsNot Nothing Then Exit For
-                Catch
+                Catch ex As Exception
+                    WriteScorerLog("DEBUG", "FindHostFfmpeg 扫描程序集跳过", ex)
                 End Try
             Next
             If hostType Is Nothing Then Return ""
 
             Dim method = hostType.GetMethod("获取FFmpeg进程文件名",
                                             Reflection.BindingFlags.Public Or Reflection.BindingFlags.NonPublic Or Reflection.BindingFlags.Static)
-            Dim value = TryCast(method?.Invoke(Nothing, Nothing), String)
+            Dim value As String = Nothing
+            If method IsNot Nothing Then
+                value = TryCast(InvokeHostMethod(method), String)
+            Else
+                ' Compatibility with host revisions where the setting instance is the only entry point.
+                Dim instanceProperty = hostType.GetProperty("实例对象",
+                    Reflection.BindingFlags.Public Or Reflection.BindingFlags.NonPublic Or Reflection.BindingFlags.Static)
+                Dim instance = instanceProperty?.GetValue(Nothing)
+                Dim processProperty = hostType.GetProperty("替代进程文件名",
+                    Reflection.BindingFlags.Public Or Reflection.BindingFlags.NonPublic Or Reflection.BindingFlags.Instance)
+                value = TryCast(processProperty?.GetValue(instance), String)
+            End If
             If String.IsNullOrWhiteSpace(value) Then Return ""
             value = value.Trim().Trim(""""c)
             If File.Exists(value) Then Return Path.GetFullPath(value)
@@ -892,11 +1050,88 @@ Public Class ScorerRun
                     Try
                         Dim candidate = Path.Combine(folder.Trim(), value)
                         If File.Exists(candidate) Then Return candidate
-                    Catch
+                    Catch ex As Exception
+                        WriteScorerLog("DEBUG", "FindHostFfmpeg PATH 检查跳过: " & folder, ex)
                     End Try
                 Next
             End If
-        Catch
+        Catch ex As Exception
+            WriteScorerLog("WARN", "FindHostFfmpeg 宿主反射失败", ex)
+        End Try
+        Return ""
+    End Function
+
+    Private Shared Function FindHostFfprobe() As String
+        Try
+            Dim hostType As Type = Nothing
+            For Each asm In AppDomain.CurrentDomain.GetAssemblies()
+                Try
+                    hostType = asm.GetType("FFmpegFreeUI.设置_v6")
+                    If hostType IsNot Nothing Then Exit For
+                Catch ex As Exception
+                    WriteScorerLog("DEBUG", "FindHostFfprobe 扫描程序集跳过", ex)
+                End Try
+            Next
+            If hostType Is Nothing Then Return ""
+
+            Dim method = hostType.GetMethod("获取FFprobe进程文件名",
+                Reflection.BindingFlags.Public Or Reflection.BindingFlags.NonPublic Or Reflection.BindingFlags.Static)
+            Dim value As String = Nothing
+            If method IsNot Nothing Then value = TryCast(InvokeHostMethod(method), String)
+
+            If String.IsNullOrWhiteSpace(value) Then
+                Dim ffmpeg = FindHostFfmpeg()
+                If Not String.IsNullOrWhiteSpace(ffmpeg) Then
+                    Dim folder = Path.GetDirectoryName(ffmpeg)
+                    If Not String.IsNullOrWhiteSpace(folder) Then
+                        Dim pairedProbe = Path.Combine(folder, "ffprobe.exe")
+                        If File.Exists(pairedProbe) Then Return pairedProbe
+                    End If
+                End If
+                Return ""
+            End If
+
+            Return ResolveExecutablePath(value)
+        Catch ex As Exception
+            WriteScorerLog("WARN", "FindHostFfprobe 宿主反射失败", ex)
+            Return ""
+        End Try
+    End Function
+
+    Private Shared Function InvokeHostMethod(method As Reflection.MethodInfo) As Object
+        Dim parameters = method.GetParameters()
+        If parameters.Length = 0 Then Return method.Invoke(Nothing, Nothing)
+
+        Dim arguments(parameters.Length - 1) As Object
+        For i = 0 To parameters.Length - 1
+            Dim parameter = parameters(i)
+            If Not parameter.IsOptional AndAlso Not parameter.HasDefaultValue Then Return Nothing
+            arguments(i) = If(parameter.HasDefaultValue, parameter.DefaultValue, Type.Missing)
+        Next
+        Return method.Invoke(Nothing, arguments)
+    End Function
+
+    Private Shared Function ResolveExecutablePath(value As String) As String
+        If String.IsNullOrWhiteSpace(value) Then Return ""
+        Dim candidate = value.Trim().Trim(""""c)
+        Try
+            If File.Exists(candidate) Then Return Path.GetFullPath(candidate)
+            Dim baseRelative = Path.Combine(AppContext.BaseDirectory, candidate)
+            If File.Exists(baseRelative) Then Return Path.GetFullPath(baseRelative)
+            If Not String.IsNullOrWhiteSpace(Path.GetDirectoryName(candidate)) Then Return ""
+            Dim pathText = Environment.GetEnvironmentVariable("PATH")
+            If Not String.IsNullOrEmpty(pathText) Then
+                For Each folder In pathText.Split(Path.PathSeparator)
+                    Try
+                        Dim pathCandidate = Path.Combine(folder.Trim(), candidate)
+                        If File.Exists(pathCandidate) Then Return Path.GetFullPath(pathCandidate)
+                    Catch ex As Exception
+                        WriteScorerLog("DEBUG", "ResolveExecutablePath PATH 检查跳过: " & folder, ex)
+                    End Try
+                Next
+            End If
+        Catch ex As Exception
+            WriteScorerLog("DEBUG", "ResolveExecutablePath 路径解析失败: " & candidate, ex)
         End Try
         Return ""
     End Function
@@ -912,7 +1147,8 @@ Public Class ScorerRun
             If Directory.Exists(full) AndAlso Not parts.Any(Function(p) String.Equals(p, full, StringComparison.OrdinalIgnoreCase)) Then
                 parts.Add(full)
             End If
-        Catch
+        Catch ex As Exception
+            WriteScorerLog("DEBUG", "AddPathFolder 跳过: " & folder, ex)
         End Try
     End Sub
 
@@ -931,7 +1167,36 @@ Public Class ScorerRun
         End If
 
         If parts.Count > 0 Then psi.EnvironmentVariables("PATH") = String.Join(Path.PathSeparator, parts)
+        ' Never inherit a selector that silently changes the scorer's --device index.
+        psi.EnvironmentVariables.Remove("ONEAPI_DEVICE_SELECTOR")
+        psi.EnvironmentVariables.Remove("SYCL_DEVICE_FILTER")
+        If String.Equals(Path.GetFullPath(scorerPath), Path.GetFullPath(SyclScorerPath), StringComparison.OrdinalIgnoreCase) Then
+            psi.EnvironmentVariables("SYCL_DEVICE_ALLOWLIST") = "BackendName:level_zero"
+        End If
     End Sub
+
+    Private Shared Function CheckLegacyDefaultDevice(scorer As String, backend As String,
+                                                     ByRef deviceText As String, ByRef errorText As String) As Boolean
+        deviceText = ""
+        errorText = ""
+        Try
+            Dim stderrText = ""
+            Dim json = RunCaptureAt(scorer, {"gpu-info"}, stderrText)
+            Using doc = JsonDocument.Parse(json.Trim())
+                Dim root = doc.RootElement
+                Dim value As JsonElement
+                If root.TryGetProperty("available", value) AndAlso value.ValueKind = JsonValueKind.True Then
+                    deviceText = GetString(root, "device")
+                    Return True
+                End If
+                errorText = GetString(root, "error")
+                If errorText = "" Then errorText = If(String.IsNullOrWhiteSpace(stderrText), backend & " 默认设备初始化失败", stderrText.Trim())
+            End Using
+        Catch ex As Exception
+            errorText = ex.Message
+        End Try
+        Return False
+    End Function
 
     Public Shared Function RunCaptureAt(scorerPath As String, args As IEnumerable(Of String), ByRef stderrText As String) As String
         Dim psi As New ProcessStartInfo(scorerPath) With {
@@ -953,7 +1218,8 @@ Public Class ScorerRun
             If Not p.WaitForExit(120000) Then
                 Try
                     p.Kill(True)
-                Catch
+                Catch ex As Exception
+                    WriteScorerLog("WARN", "杀掉超时评分器进程失败", ex)
                 End Try
                 Throw New TimeoutException("vmafx-score.exe 超过 120 秒未返回")
             End If
@@ -978,8 +1244,34 @@ Public Class ScorerRun
             errorText = "未安装 " & kind.ToUpperInvariant() & " 评分器"
             Return False
         End If
+        If kind = BackendCuda Then
+            Dim lastError = ""
+            Dim candidates = CudaScorerCandidates()
+            For Each scorer In candidates
+                Dim candidateDevice = ""
+                Dim candidateError = ""
+                If CheckBackendAt(scorer, kind, candidateDevice, candidateError) Then
+                    SelectCudaScorer(scorer)
+                    deviceText = candidateDevice
+                    If String.Equals(scorer, LegacyCudaScorerPath, StringComparison.OrdinalIgnoreCase) AndAlso
+                       candidates.Any(Function(path) String.Equals(path, ZeroCopyScorerPath, StringComparison.OrdinalIgnoreCase)) Then
+                        WriteScorerLog("WARN", "CUDA 零拷贝评分器不可启动，改用传统 CUDA 评分器：" & scorer)
+                    End If
+                    Return True
+                End If
+                lastError = candidateError
+            Next
+            errorText = If(String.IsNullOrWhiteSpace(lastError), "CUDA 初始化失败", lastError)
+            Return False
+        End If
+        Return CheckBackendAt(ScorerPathFor(kind), kind, deviceText, errorText)
+    End Function
+
+    Private Shared Function CheckBackendAt(scorer As String, kind As String,
+                                           ByRef deviceText As String, ByRef errorText As String) As Boolean
+        deviceText = ""
+        errorText = ""
         Try
-            Dim scorer = ScorerPathFor(kind)
             Dim stderrText As String = ""
             Dim mode = If(kind = BackendCuda, "cuda-info", "gpu-info")
             Dim json = RunCaptureAt(scorer, {mode}, stderrText)
@@ -1136,8 +1428,9 @@ Public Class ScorerRun
                     RaiseEvent LogLine(Me, "错误：" & GetString(root, "message"))
                 End If
             End Using
-        Catch
+        Catch ex As Exception
             RaiseEvent LogLine(Me, line)
+            WriteScorerLog("DEBUG", "HandleStdoutLine 解析失败", ex)
         End Try
     End Sub
 
@@ -1227,14 +1520,149 @@ Public Class ScorerRun
         Return fallback
     End Function
 
+    ' 兼容现有调用：统一通过 ScorerLog 输出，并附带模块名，避免日志来源不明。
+    Private Shared Sub WriteScorerLog(level As String, message As String, Optional ex As Exception = Nothing)
+        ScorerLog.Write(level, message, ex, "ScorerRunner")
+    End Sub
+
     Public Sub Dispose() Implements IDisposable.Dispose
         Cancel()
         If _process IsNot Nothing Then
             Try
                 _process.Dispose()
-            Catch
+            Catch ex As Exception
+                WriteScorerLog("WARN", "dispose process failed", ex)
             End Try
             _process = Nothing
         End If
     End Sub
 End Class
+
+''' <summary>
+''' 评分器运行时轻量级日志：写入 LocalAppData\VmafxBridge\scorer.log，
+''' 用于诊断空捕获异常、路径解析失败和运行时释放问题。
+''' 支持按 VMAFX_LOG_LEVEL 控制最低输出级别（默认 INFO）、超过 5MB 时的日志轮转（最多保留 .1~.3 三个历史文件），
+''' 并在 VMAFX_LOG_DEBUG_OUTPUT=1/true/on 时同时输出到 OutputDebugString，便于调试查看。
+''' </summary>
+Friend Module ScorerLog
+    Private ReadOnly LogLock As New Object()
+    Private ReadOnly LogPath As String
+
+    Public Enum LogLevel
+        DEBUG = 0
+        INFO = 1
+        WARN = 2
+        [Error] = 3
+    End Enum
+
+    Private Const MaxLogSize As Long = 5L * 1024L * 1024L
+    Private Const MaxHistoryFiles As Integer = 3
+
+    Private MinLevel As LogLevel = LogLevel.INFO
+    Private WriteToDebugger As Boolean = False
+
+    Sub New()
+        Try
+            Dim dir = BridgePaths.DataDirectory
+            Directory.CreateDirectory(dir)
+            LogPath = Path.Combine(dir, "scorer.log")
+            MinLevel = ParseLogLevel(Environment.GetEnvironmentVariable("VMAFX_LOG_LEVEL"), LogLevel.INFO)
+            WriteToDebugger = ParseOnOff(Environment.GetEnvironmentVariable("VMAFX_LOG_DEBUG_OUTPUT"))
+        Catch
+            LogPath = ""
+        End Try
+    End Sub
+
+    Public Sub Write(level As String, message As String, Optional ex As Exception = Nothing, Optional moduleName As String = "")
+        WriteCore(LogPath, LogLock, level, message, ex, moduleName)
+    End Sub
+
+    ''' <summary>
+    ''' 共用写入核心：按最低级别过滤、超过阈值时轮转、追加写入日志文件，并可选输出到调试器。
+    ''' </summary>
+    Friend Sub WriteCore(logPath As String, lockObj As Object, level As String, message As String, Optional ex As Exception = Nothing, Optional moduleName As String = "")
+        If String.IsNullOrEmpty(logPath) Then Return
+        Dim lvl = ParseLogLevel(level, LogLevel.INFO)
+        If lvl < MinLevel Then Return
+        SyncLock lockObj
+            Try
+                RotateIfNeeded(logPath)
+                Dim line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) &
+                           " [" & If(level, "INFO").ToUpperInvariant() & "] " &
+                           If(moduleName, "").Trim() & " :: " & message
+                If ex IsNot Nothing Then line &= " :: " & ex.ToString()
+                File.AppendAllText(logPath, line & Environment.NewLine)
+                If WriteToDebugger Then
+                    Try
+                        OutputDebugString(line)
+                    Catch
+                    End Try
+                End If
+            Catch
+            End Try
+        End SyncLock
+    End Sub
+
+    Private Sub RotateIfNeeded(logPath As String)
+        Try
+            Dim info As New FileInfo(logPath)
+            If Not info.Exists OrElse info.Length <= MaxLogSize Then Return
+            Dim dir = Path.GetDirectoryName(logPath)
+            Dim name = Path.GetFileName(logPath)
+            ' 先移除最旧的历史文件，保证最多只保留 MaxHistoryFiles 个历史副本且不丢弃当前日志。
+            Dim oldest = Path.Combine(dir, name & "." & MaxHistoryFiles)
+            If File.Exists(oldest) Then File.Delete(oldest)
+            ' 现有历史文件后移一位（.2 -> .3，.1 -> .2），再把当前日志重命名为 .1。
+            For i = MaxHistoryFiles - 1 To 1 Step -1
+                Dim src = Path.Combine(dir, name & "." & i)
+                If File.Exists(src) Then File.Move(src, Path.Combine(dir, name & "." & (i + 1)))
+            Next
+            File.Move(logPath, Path.Combine(dir, name & ".1"))
+        Catch
+        End Try
+    End Sub
+
+    Private Function ParseLogLevel(text As String, fallback As LogLevel) As LogLevel
+        If String.IsNullOrWhiteSpace(text) Then Return fallback
+        Select Case text.Trim().ToUpperInvariant()
+            Case "DEBUG" : Return LogLevel.DEBUG
+            Case "INFO" : Return LogLevel.INFO
+            Case "WARN", "WARNING" : Return LogLevel.WARN
+            Case "ERROR", "ERR" : Return LogLevel.[Error]
+            Case Else : Return fallback
+        End Select
+    End Function
+
+    Private Function ParseOnOff(text As String) As Boolean
+        Dim t = If(text, "").Trim().ToLowerInvariant()
+        Return t = "1" OrElse t = "true" OrElse t = "on" OrElse t = "yes"
+    End Function
+
+    <DllImport("kernel32.dll", CharSet:=CharSet.Unicode)>
+    Private Sub OutputDebugString(ByVal message As String)
+    End Sub
+End Module
+
+''' <summary>
+''' 插件主流程轻量级日志：写入插件数据目录\plugin.log，与 scorer.log 分离，
+''' 用于记录评测启动/结束、每项指标完成、模型解析和后端检测等关键节点，便于故障诊断。
+''' 级别、轮转和调试输出与 ScorerLog 共用同一套环境变量控制。
+''' </summary>
+Friend Module PluginLog
+    Private ReadOnly LogLock As New Object()
+    Private ReadOnly LogPath As String
+
+    Sub New()
+        Try
+            Dim dir = BridgePaths.DataDirectory
+            Directory.CreateDirectory(dir)
+            LogPath = Path.Combine(dir, "plugin.log")
+        Catch
+            LogPath = ""
+        End Try
+    End Sub
+
+    Public Sub Write(level As String, message As String, Optional ex As Exception = Nothing, Optional moduleName As String = "")
+        WriteCore(LogPath, LogLock, level, message, ex, moduleName)
+    End Sub
+End Module

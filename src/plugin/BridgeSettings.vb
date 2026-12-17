@@ -6,7 +6,7 @@ Imports System.Windows.Forms
 
 ''' <summary>
 ''' 插件内的最小设置宿主：沿用 3FUI 质量评测页的调用方式，
-''' 但页面状态落在 VmafxBridge 自己的 LocalAppData 文件中，不写宿主配置。
+''' 页面状态写入插件自己的数据目录，不写宿主配置。
 ''' </summary>
 Public Module BridgeSettings
     Private ReadOnly 状态锁 As New Object()
@@ -30,6 +30,21 @@ Public Module BridgeSettings
         Return ScorerRun.FfprobePath
     End Function
 
+    Public Function 获取宿主界面缩放() As Single
+        ' UIScale was added after the legacy LakeUI version; reflection keeps 6.6.10 hosts working.
+        Try
+            Dim optionsType = GetType(LakeUI.ModernComboBox).Assembly.GetType("LakeUI.GlobalOptions", False)
+            Dim scaleProperty = optionsType?.GetProperty("UIScale", BindingFlags.Public Or BindingFlags.Static)
+            If scaleProperty IsNot Nothing Then
+                Dim value = Convert.ToSingle(scaleProperty.GetValue(Nothing), System.Globalization.CultureInfo.InvariantCulture)
+                If Single.IsFinite(value) AndAlso value > 0 Then Return value
+            End If
+        Catch ex As Exception
+            ScorerLog.Write("DEBUG", "读取宿主全局界面倍率失败，使用 1.0", ex)
+        End Try
+        Return 1.0F
+    End Function
+
     Public Function 获取有效工作目录() As String
         Try
             Dim ffmpeg = ScorerRun.FfmpegPath
@@ -48,7 +63,8 @@ Public Module BridgeSettings
             Dim statePath = 设置文件路径()
             Directory.CreateDirectory(Path.GetDirectoryName(statePath))
             File.WriteAllText(statePath, text, System.Text.Encoding.UTF8)
-        Catch
+        Catch ex As Exception
+            ScorerLog.Write("WARN", "后台保存设置失败", ex)
         End Try
     End Sub
 
@@ -60,16 +76,66 @@ Public Module BridgeSettings
                 Dim value = JsonSerializer.Deserialize(Of 页面设置)(text, BridgeJson.Options)
                 If value IsNot Nothing Then Return value
             End If
-        Catch
+        Catch ex As Exception
+            ScorerLog.Write("WARN", "载入设置失败，将使用默认设置", ex)
         End Try
         Return New 页面设置()
     End Function
 
     Private Function 设置文件路径() As String
-        Return Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "VmafxBridge", "quality-ui.json")
+        Return Path.Combine(BridgePaths.DataDirectory, "quality-ui.json")
     End Function
+End Module
+
+''' <summary>
+''' 统一管理插件设置、日志和内嵌运行时目录。
+''' 在插件 DLL 旁创建 VmafxBridge-Portable 目录即可启用便携模式。
+''' </summary>
+Public Module BridgePaths
+    Private ReadOnly 路径锁 As New Object()
+    Private _dataDirectory As String
+    Private _portableMode As Boolean
+    Private _initialized As Boolean
+
+    Public ReadOnly Property IsPortableMode As Boolean
+        Get
+            EnsureInitialized()
+            Return _portableMode
+        End Get
+    End Property
+
+    Public ReadOnly Property DataDirectory As String
+        Get
+            EnsureInitialized()
+            Return _dataDirectory
+        End Get
+    End Property
+
+    Private Sub EnsureInitialized()
+        SyncLock 路径锁
+            If _initialized Then Return
+
+            Dim assemblyDirectory = AppContext.BaseDirectory
+            Try
+                Dim location = GetType(BridgePaths).Assembly.Location
+                Dim directory = Path.GetDirectoryName(location)
+                If Not String.IsNullOrWhiteSpace(directory) Then assemblyDirectory = directory
+            Catch ex As Exception
+                ' Dynamic/in-memory hosting may not expose an assembly path.
+            End Try
+
+            Dim portableDirectory = Path.Combine(assemblyDirectory, "VmafxBridge-Portable")
+            If Directory.Exists(portableDirectory) Then
+                _portableMode = True
+                _dataDirectory = portableDirectory
+            Else
+                _portableMode = False
+                _dataDirectory = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VmafxBridge")
+            End If
+            _initialized = True
+        End SyncLock
+    End Sub
 End Module
 
 Public Class 页面设置
@@ -110,7 +176,8 @@ Public Module BridgeTheme
                         _hostType = t
                         Exit For
                     End If
-                Catch
+                Catch ex As Exception
+                    ScorerLog.Write("DEBUG", "扫描宿主主题程序集跳过", ex)
                 End Try
             Next
             _hostChecked = True
@@ -125,7 +192,8 @@ Public Module BridgeTheme
                 Try
                     Dim prop = host.GetProperty("当前为浅色模式", BindingFlags.Public Or BindingFlags.Static)
                     If prop IsNot Nothing Then Return CBool(prop.GetValue(Nothing))
-                Catch
+                Catch ex As Exception
+                    ScorerLog.Write("WARN", "读取宿主当前为浅色模式失败", ex)
                 End Try
             End If
             Return False
@@ -157,7 +225,8 @@ Public Module BridgeTheme
                     确保订阅宿主主题(host)
                     Return
                 End If
-            Catch
+            Catch ex As Exception
+                    ScorerLog.Write("WARN", "调用宿主应用当前主题到窗体失败", ex)
             End Try
         End If
         form.BackColor = Color.FromArgb(24, 24, 24)
@@ -182,7 +251,8 @@ Public Module BridgeTheme
             ev.AddEventHandler(target, _hostHandler)
             _hostHandlerTarget = target
             _subscribed = True
-        Catch
+        Catch ex As Exception
+            ScorerLog.Write("WARN", "订阅宿主主题已更改事件失败", ex)
         End Try
     End Sub
 End Module

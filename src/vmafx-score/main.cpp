@@ -69,11 +69,14 @@ extern "C" {
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <memory>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
 
-static const char *kVersion = "0.2.3";
+static const char *kVersion = "0.3.0";
 
 #if defined(VMAFX_ENABLE_SYCL)
 static const char *kGpuBackend = "sycl";
@@ -145,11 +148,36 @@ static std::wstring dir_of(const std::wstring &path)
 
 struct ChildProcess {
     HANDLE process = nullptr;
+    HANDLE job = nullptr;
     HANDLE read_pipe = nullptr;
+    HANDLE stderr_pipe = nullptr;
+    std::shared_ptr<std::string> stderr_capture;
+    std::thread stderr_thread;
     std::string stderr_text;
     DWORD exit_code = 0;
     bool finished = false;
+    ChildProcess() = default;
+    ChildProcess(const ChildProcess &) = delete;
+    ChildProcess &operator=(const ChildProcess &) = delete;
+    ChildProcess(ChildProcess &&other) noexcept;
+    ChildProcess &operator=(ChildProcess &&other) noexcept;
+    ~ChildProcess();
+    void swap(ChildProcess &other) noexcept;
 };
+
+static constexpr size_t kMaxCapturedStderr = 64 * 1024;
+
+static void drain_stderr(HANDLE pipe, const std::shared_ptr<std::string> &capture)
+{
+    char buf[4096];
+    for (;;) {
+        DWORD n = 0;
+        if (!ReadFile(pipe, buf, sizeof(buf), &n, nullptr) || n == 0) break;
+        if (capture->size() + n > kMaxCapturedStderr)
+            capture->erase(0, capture->size() + n - kMaxCapturedStderr);
+        capture->append(buf, n);
+    }
+}
 
 static ChildProcess start_process(const std::wstring &command, const wchar_t *tag)
 {
@@ -165,51 +193,84 @@ static ChildProcess start_process(const std::wstring &command, const wchar_t *ta
         throw std::runtime_error("CreatePipe failed");
     SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
 
-    HANDLE err_null = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                  &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (err_null == INVALID_HANDLE_VALUE) {
+    HANDLE stderr_read = nullptr, stderr_write = nullptr;
+    if (!CreatePipe(&stderr_read, &stderr_write, &sa, 0)) {
         DWORD e = GetLastError();
         CloseHandle(stdout_read);
         CloseHandle(stdout_write);
-        throw std::runtime_error("cannot open NUL for stderr (GetLastError=" +
+        throw std::runtime_error("CreatePipe(stderr) failed (GetLastError=" +
                                  std::to_string(e) + ")");
     }
+    SetHandleInformation(stderr_read, HANDLE_FLAG_INHERIT, 0);
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = stdout_write;
-    si.hStdError = err_null;
+    si.hStdError = stderr_write;
     si.hStdInput = nullptr;
 
     PROCESS_INFORMATION pi{};
     std::vector<wchar_t> cmd(command.begin(), command.end());
     cmd.push_back(0);
+    cp.job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!cp.job || !SetInformationJobObject(cp.job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        CloseHandle(stdout_read);
+        CloseHandle(stdout_write);
+        CloseHandle(stderr_read);
+        CloseHandle(stderr_write);
+        throw std::runtime_error("cannot create child process job");
+    }
     BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+                             CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
     CloseHandle(stdout_write);
-    CloseHandle(err_null);
+    CloseHandle(stderr_write);
     if (!ok) {
         CloseHandle(stdout_read);
+        CloseHandle(stderr_read);
         throw std::runtime_error("CreateProcessW failed: " + to_utf8(command));
     }
-    CloseHandle(pi.hThread);
     cp.process = pi.hProcess;
     cp.read_pipe = stdout_read;
+    cp.stderr_pipe = stderr_read;
+    if (!AssignProcessToJobObject(cp.job, cp.process)) {
+        TerminateProcess(cp.process, 124);
+        CloseHandle(pi.hThread);
+        throw std::runtime_error("cannot assign child process to cleanup job");
+    }
+    if (ResumeThread(pi.hThread) == (DWORD)-1) {
+        CloseHandle(pi.hThread);
+        throw std::runtime_error("cannot resume child process");
+    }
+    CloseHandle(pi.hThread);
+    cp.stderr_capture = std::make_shared<std::string>();
+    const HANDLE drain_handle = cp.stderr_pipe;
+    const auto capture = cp.stderr_capture;
+    cp.stderr_thread = std::thread([drain_handle, capture] { drain_stderr(drain_handle, capture); });
     return cp;
 }
 
-static bool read_exact(HANDLE h, void *buf, size_t size)
+enum class ExactReadResult { Complete, Eof, Truncated, Error };
+
+static ExactReadResult read_frame(HANDLE h, void *buf, size_t size, DWORD &error)
 {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0;
     while (got < size) {
         DWORD n = 0;
         BOOL ok = ReadFile(h, p + got, (DWORD)(size - got), &n, nullptr);
-        if (!ok || n == 0) return false;
+        if (!ok) {
+            error = GetLastError();
+            if (error == ERROR_BROKEN_PIPE || error == ERROR_HANDLE_EOF)
+                return got == 0 ? ExactReadResult::Eof : ExactReadResult::Truncated;
+            return ExactReadResult::Error;
+        }
+        if (n == 0) return got == 0 ? ExactReadResult::Eof : ExactReadResult::Truncated;
         got += n;
     }
-    return true;
+    return ExactReadResult::Complete;
 }
 
 static std::string read_all(HANDLE h)
@@ -226,22 +287,64 @@ static std::string read_all(HANDLE h)
 
 static void finish_process(ChildProcess &cp, bool wait = true)
 {
-    if (!cp.process) return;
-    if (wait) {
-        DWORD wr = WaitForSingleObject(cp.process, 120000);
-        if (wr == WAIT_TIMEOUT) {
+    if (cp.finished) return;
+    if (cp.process) {
+        DWORD wr = wait ? WaitForSingleObject(cp.process, 10000) : WAIT_TIMEOUT;
+        if (wr != WAIT_OBJECT_0) {
             TerminateProcess(cp.process, 124);
+            if (cp.job) {
+                CloseHandle(cp.job);
+                cp.job = nullptr;
+            }
             WaitForSingleObject(cp.process, 5000);
         }
-        GetExitCodeProcess(cp.process, &cp.exit_code);
+        if (!GetExitCodeProcess(cp.process, &cp.exit_code))
+            cp.exit_code = STILL_ACTIVE;
+    }
+    if (cp.job) {
+        CloseHandle(cp.job);
+        cp.job = nullptr;
     }
     if (cp.read_pipe) {
         CloseHandle(cp.read_pipe);
         cp.read_pipe = nullptr;
     }
-    CloseHandle(cp.process);
-    cp.process = nullptr;
+    if (cp.stderr_thread.joinable()) cp.stderr_thread.join();
+    if (cp.stderr_capture) cp.stderr_text = *cp.stderr_capture;
+    if (cp.stderr_pipe) {
+        CloseHandle(cp.stderr_pipe);
+        cp.stderr_pipe = nullptr;
+    }
+    if (cp.process) {
+        CloseHandle(cp.process);
+        cp.process = nullptr;
+    }
     cp.finished = true;
+}
+
+static void terminate_process(ChildProcess &cp)
+{
+    finish_process(cp, false);
+}
+
+ChildProcess::~ChildProcess() { terminate_process(*this); }
+ChildProcess::ChildProcess(ChildProcess &&other) noexcept { swap(other); }
+ChildProcess &ChildProcess::operator=(ChildProcess &&other) noexcept
+{
+    if (this != &other) { terminate_process(*this); swap(other); }
+    return *this;
+}
+void ChildProcess::swap(ChildProcess &other) noexcept
+{
+    std::swap(process, other.process);
+    std::swap(job, other.job);
+    std::swap(read_pipe, other.read_pipe);
+    std::swap(stderr_pipe, other.stderr_pipe);
+    std::swap(stderr_capture, other.stderr_capture);
+    stderr_thread.swap(other.stderr_thread);
+    stderr_text.swap(other.stderr_text);
+    std::swap(exit_code, other.exit_code);
+    std::swap(finished, other.finished);
 }
 
 static std::string run_capture(const std::wstring &command, DWORD &exit_code)
@@ -250,8 +353,9 @@ static std::string run_capture(const std::wstring &command, DWORD &exit_code)
     std::string out = read_all(cp.read_pipe);
     finish_process(cp);
     exit_code = cp.exit_code;
-    if (exit_code != 0)
+    if (exit_code != 0) {
         throw std::runtime_error("ffprobe failed (" + std::to_string(exit_code) + "): " + cp.stderr_text);
+    }
     return out;
 }
 
@@ -895,8 +999,9 @@ struct FrameSource {
     int height = 0;
     int bitdepth = 8;
     virtual ~FrameSource() = default;
-    virtual bool read(std::vector<uint8_t> &frame) = 0;
-    virtual void close() {}
+    enum class ReadResult { Frame, Eof };
+    virtual ReadResult read(std::vector<uint8_t> &frame) = 0;
+    virtual void close(bool abort = false) { (void)abort; }
     size_t frame_size() const
     {
         size_t samples = (size_t)width * height;
@@ -915,13 +1020,23 @@ struct RawSource : FrameSource {
         file.open(fs::path(path), std::ios::binary);
         if (!file) throw std::runtime_error("cannot open raw input");
     }
-    bool read(std::vector<uint8_t> &frame) override
+    ReadResult read(std::vector<uint8_t> &frame) override
     {
         frame.resize(frame_size());
         file.read((char *)frame.data(), (std::streamsize)frame.size());
-        return file.gcount() == (std::streamsize)frame.size();
+        if (file.gcount() == (std::streamsize)frame.size()) return ReadResult::Frame;
+        if (file.gcount() == 0 && file.eof()) return ReadResult::Eof;
+        throw std::runtime_error("truncated raw input frame");
     }
 };
+
+struct DecodeFailure : std::runtime_error {
+    unsigned decoded_frames;
+    explicit DecodeFailure(const std::string &message, unsigned frames = 0)
+        : std::runtime_error(message), decoded_frames(frames) {}
+};
+
+enum class HwAccel { None, Qsv, D3d11va };
 
 struct PipeSource : FrameSource {
     ChildProcess cp;
@@ -930,41 +1045,67 @@ struct PipeSource : FrameSource {
     {
         width = w; height = h; bitdepth = bpc;
         cmd = command;
-        cp = start_process(command, L"ffmpeg");
+        try {
+            cp = start_process(command, L"ffmpeg");
+        } catch (const std::exception &e) {
+            throw DecodeFailure(std::string("cannot start ffmpeg decoder: ") + e.what());
+        }
     }
-    bool read(std::vector<uint8_t> &frame) override
+    ReadResult read(std::vector<uint8_t> &frame) override
     {
         frame.resize(frame_size());
-        return read_exact(cp.read_pipe, frame.data(), frame.size());
+        DWORD error = 0;
+        const ExactReadResult result = read_frame(cp.read_pipe, frame.data(), frame.size(), error);
+        if (result == ExactReadResult::Complete) return ReadResult::Frame;
+        if (result == ExactReadResult::Eof) return ReadResult::Eof;
+        if (result == ExactReadResult::Truncated)
+            throw DecodeFailure("ffmpeg produced a truncated rawvideo frame");
+        throw DecodeFailure("ffmpeg stdout read failed (GetLastError=" + std::to_string(error) + ")");
     }
-    void close() override
+    void close(bool abort = false) override
     {
         if (!cp.finished) {
-            finish_process(cp);
-            if (cp.exit_code != 0 && !cp.stderr_text.empty())
-                std::cerr << "ffmpeg exited " << cp.exit_code << ": " << cp.stderr_text << "\n";
+            finish_process(cp, !abort);
+            if (!abort && cp.exit_code != 0) {
+                std::string detail = cp.stderr_text.empty() ? "" : ": " + cp.stderr_text;
+                throw DecodeFailure("ffmpeg exited " + std::to_string(cp.exit_code) + detail);
+            }
         }
     }
 };
 
 static std::wstring build_ffmpeg_command(const std::wstring &ffmpeg, const std::wstring &input,
-                                         int out_w, int out_h, const std::wstring &pix_fmt,
+                                         const VideoInfo &info, int out_w, int out_h,
+                                         const std::wstring &pix_fmt,
                                          const std::wstring &trim_start, const std::wstring &trim_dur,
-                                         bool do_scale)
+                                         bool do_scale, HwAccel hwaccel)
 {
-    std::wstring cmd = quote_arg(ffmpeg) + L" -hide_banner -loglevel error -nostdin";
+    std::wstring cmd = quote_arg(ffmpeg) + L" -hide_banner -loglevel error -nostdin -xerror";
+    if (hwaccel == HwAccel::Qsv) {
+        cmd += L" -init_hw_device d3d11va=intel:,vendor_id=0x8086";
+        cmd += L" -init_hw_device qsv=qsv@intel -hwaccel qsv -hwaccel_device qsv"
+               L" -hwaccel_output_format qsv";
+    } else if (hwaccel == HwAccel::D3d11va) {
+        cmd += L" -init_hw_device d3d11va=intel:,vendor_id=0x8086"
+               L" -hwaccel d3d11va -hwaccel_device intel"
+               L" -hwaccel_output_format d3d11";
+    }
     if (!trim_start.empty() && trim_start != L"0") cmd += L" -ss " + trim_start;
     if (!trim_dur.empty() && trim_dur != L"0") cmd += L" -t " + trim_dur;
     cmd += L" -i " + quote_arg(input);
     cmd += L" -map 0:v:0 -an -sn -dn -vf ";
-    std::wstring filter = L"setpts=PTS-STARTPTS";
+    std::wstring filter;
+    if (hwaccel != HwAccel::None)
+        filter = info.bitdepth > 8 ? L"hwdownload,format=p010le" : L"hwdownload,format=nv12";
+    else
+        filter = L"setpts=PTS-STARTPTS";
     if (do_scale) {
         filter += L",scale=" + std::to_wstring(out_w) + L":" + std::to_wstring(out_h) +
                   L":flags=bicubic";
     }
     filter += L",format=" + pix_fmt;
     cmd += quote_arg(filter);
-    cmd += L" -f rawvideo -pix_fmt " + pix_fmt + L" pipe:1";
+    cmd += L" -fps_mode passthrough -f rawvideo -pix_fmt " + pix_fmt + L" pipe:1";
     return cmd;
 }
 
@@ -1256,9 +1397,11 @@ struct ScoreOptions {
     bool gpu_off = false;
     bool decode_cuda = false;
     bool keep_dynamic_hdr = false;
+    std::wstring hwaccel = L"none";
     std::string backend;
     int device = -1;
     std::wstring cuda_device = L"0";
+    bool cuda_device_explicit = false;
     int scale_w = 0, scale_h = 0;
     std::wstring trim_start, trim_dur;
     std::string color_range_ref, color_primaries_ref, color_trc_ref, color_matrix_ref;
@@ -1404,6 +1547,22 @@ static std::string av_error_text(int ret)
     char buf[AV_ERROR_MAX_STRING_SIZE]{};
     if (av_strerror(ret, buf, sizeof(buf)) < 0) return std::to_string(ret);
     return buf;
+}
+
+static void validate_cuda_decode_device(const ScoreOptions &opt)
+{
+    AVBufferRef *hw = nullptr;
+    const std::string device = to_utf8(opt.cuda_device);
+    const int ret = av_hwdevice_ctx_create(&hw, AV_HWDEVICE_TYPE_CUDA,
+                                           device.empty() ? nullptr : device.c_str(), nullptr, 0);
+    if (ret < 0) {
+        const std::string message = "requested CUDA decode device '" + device +
+                                    "' could not be initialized: av_hwdevice_ctx_create(CUDA) failed: " +
+                                    av_error_text(ret);
+        av_buffer_unref(&hw);
+        throw std::runtime_error(message);
+    }
+    av_buffer_unref(&hw);
 }
 
 static void throw_vmafx(VmafxStatus st, VmafxError *err, const std::string &what)
@@ -2280,8 +2439,14 @@ struct ZeroCopySession {
         std::string device = to_utf8(opt.cuda_device);
         int ret = av_hwdevice_ctx_create(&hw, AV_HWDEVICE_TYPE_CUDA,
                                          device.empty() ? nullptr : device.c_str(), nullptr, 0);
-        if (ret < 0)
-            throw ZeroCopyUnavailable("av_hwdevice_ctx_create(CUDA) failed: " + av_error_text(ret));
+        if (ret < 0) {
+            const std::string message = "av_hwdevice_ctx_create(CUDA) failed: " + av_error_text(ret);
+            if (opt.cuda_device_explicit) {
+                throw std::runtime_error("requested CUDA decode device '" + device +
+                                         "' could not be initialized: " + message);
+            }
+            throw ZeroCopyUnavailable(message);
+        }
         auto *dc = reinterpret_cast<AVHWDeviceContext *>(hw->data);
         cu = reinterpret_cast<AVCUDADeviceContext *>(dc->hwctx);
         if (!cu)
@@ -2832,7 +2997,56 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
 
 #endif // VMAFX_ZEROCOPY_CUDA
 
-static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
+// A retry creates a new instance, so no feature history, pictures, decoder
+// processes or GPU state from a failed pass can leak into the next pass.
+struct PipeScoringSession {
+    VmafContext *ctx = nullptr;
+    VmafModel *model = nullptr;
+    std::unique_ptr<FrameSource> ref, dist;
+#if defined(VMAFX_ENABLE_CUDA)
+    VmafCudaState *gpu_state = nullptr;
+#elif defined(VMAFX_ENABLE_SYCL)
+    VmafSyclState *gpu_state = nullptr;
+#elif defined(VMAFX_ENABLE_HIP)
+    VmafHipState *gpu_state = nullptr;
+#endif
+    ~PipeScoringSession()
+    {
+        if (ref) { try { ref->close(true); } catch (...) {} }
+        if (dist) { try { dist->close(true); } catch (...) {} }
+        if (model) vmaf_model_destroy(model);
+        const int close_ret = ctx ? vmaf_close(ctx) : 0;
+#if defined(VMAFX_ENABLE_CUDA) || defined(VMAFX_ENABLE_SYCL) || defined(VMAFX_ENABLE_HIP)
+        if (gpu_state && close_ret == 0) {
+#if defined(VMAFX_ENABLE_CUDA)
+            vmaf_cuda_state_free(gpu_state);
+#elif defined(VMAFX_ENABLE_SYCL)
+            vmaf_sycl_state_free(&gpu_state);
+#else
+            vmaf_hip_state_free(&gpu_state);
+#endif
+        }
+#endif
+    }
+
+    std::string abort_decoders()
+    {
+        std::string diagnostic;
+        auto stop = [&](std::unique_ptr<FrameSource> &source, const char *label) {
+            if (!source) return;
+            source->close(true);
+            const auto *pipe = dynamic_cast<const PipeSource *>(source.get());
+            if (pipe && !pipe->cp.stderr_text.empty())
+                diagnostic += std::string("\n") + label + " stderr: " + pipe->cp.stderr_text;
+        };
+        stop(ref, "reference");
+        stop(dist, "distorted");
+        return diagnostic;
+    }
+};
+
+static int do_score_pipe(const ScoreOptions &opt, const char *decode_name,
+                         HwAccel hwaccel = HwAccel::None)
 {
     const std::wstring ffmpeg = opt.ffmpeg.empty() ? L"ffmpeg.exe" : opt.ffmpeg;
     const std::wstring ffprobe = opt.ffprobe.empty() ? L"ffprobe.exe" : opt.ffprobe;
@@ -2910,7 +3124,8 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
 
     std::string pix_fmt = opt.pix_fmt;
     if (pix_fmt.empty())
-        pix_fmt = (image_hdr || ref_info.bitdepth > 8) ? "yuv420p10le" : "yuv420p";
+        pix_fmt = (image_hdr || ref_info.bitdepth > 8 || dist_info.bitdepth > 8)
+                      ? "yuv420p10le" : "yuv420p";
     if (pix_fmt != "yuv420p" && pix_fmt != "yuv420p10le")
         throw std::runtime_error("only yuv420p and yuv420p10le are supported");
     const int bitdepth = pix_fmt == "yuv420p10le" ? 10 : 8;
@@ -2962,7 +3177,11 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
         std::cerr << "warning: SDR model selected for HDR input; score is not meaningful\n";
     }
 
-    VmafContext *ctx = nullptr;
+    PipeScoringSession session;
+    VmafContext *&ctx = session.ctx;
+    VmafModel *&model = session.model;
+    auto &ref_src = session.ref;
+    auto &dist_src = session.dist;
     VmafConfiguration cfg{};
     cfg.log_level = VMAF_LOG_LEVEL_ERROR;
     cfg.n_threads = opt.threads;
@@ -2976,13 +3195,13 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
     // the host and uploaded into the backend's device pool, so HDR runs on the
     // GPU on all three backends.
 #if defined(VMAFX_ENABLE_CUDA)
-    VmafCudaState *gpu_state = nullptr;
+    VmafCudaState *&gpu_state = session.gpu_state;
     const bool use_gpu = !opt.gpu_off;
 #elif defined(VMAFX_ENABLE_SYCL)
-    VmafSyclState *gpu_state = nullptr;
+    VmafSyclState *&gpu_state = session.gpu_state;
     const bool use_gpu = !opt.gpu_off;
 #else
-    VmafHipState *gpu_state = nullptr;
+    VmafHipState *&gpu_state = session.gpu_state;
     const bool use_gpu = !opt.gpu_off;
 #endif
     if (use_gpu) {
@@ -3021,14 +3240,6 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
         ret = vmaf_hip_import_state(ctx, gpu_state);
 #endif
         if (ret != 0) {
-            vmaf_close(ctx);
-#if defined(VMAFX_ENABLE_CUDA)
-            vmaf_cuda_state_free(gpu_state);
-#elif defined(VMAFX_ENABLE_SYCL)
-            vmaf_sycl_state_free(&gpu_state);
-#else
-            vmaf_hip_state_free(&gpu_state);
-#endif
             throw std::runtime_error(std::string(kGpuBackend) +
                                      " import state failed: " + std::to_string(ret));
         }
@@ -3042,8 +3253,6 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
         pic_cfg.pic_prealloc_method = VMAF_CUDA_PICTURE_PREALLOCATION_METHOD_HOST;
         ret = vmaf_cuda_preallocate_pictures(ctx, pic_cfg);
         if (ret != 0) {
-            vmaf_close(ctx);
-            vmaf_cuda_state_free(gpu_state);
             throw std::runtime_error("CUDA preallocate pictures failed: " + std::to_string(ret));
         }
 #endif
@@ -3055,37 +3264,30 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
     }
 #endif
 
-    VmafModel *model = nullptr;
     VmafModelConfig mcfg{};
     mcfg.name = nullptr;
     mcfg.flags = VMAF_MODEL_FLAGS_DEFAULT;
     std::string model_utf8 = to_utf8(opt.model);
     ret = vmaf_model_load_from_path(&model, &mcfg, model_utf8.c_str());
     if (ret != 0) {
-        vmaf_close(ctx);
         throw std::runtime_error("model load failed: " + model_utf8 + " (" + std::to_string(ret) + ")");
     }
     ret = vmaf_use_features_from_model(ctx, model);
     if (ret != 0) {
-        vmaf_model_destroy(model);
-        vmaf_close(ctx);
         throw std::runtime_error("use_features_from_model failed: " + std::to_string(ret));
     }
     if (hdr_model) {
         ret = vmaf_set_input_colorimetry(ctx, &ref_color, &dist_color);
         if (ret != 0) {
-            vmaf_model_destroy(model);
-            vmaf_close(ctx);
             throw std::runtime_error("set_input_colorimetry failed: " + std::to_string(ret));
         }
     }
 
-    FrameSource *ref_src = nullptr;
-    FrameSource *dist_src = nullptr;
+    unsigned index = 0;
     try {
         if (opt.raw) {
-            ref_src = new RawSource(opt.ref, out_w, out_h, bitdepth);
-            dist_src = new RawSource(opt.dist, out_w, out_h, bitdepth);
+            ref_src = std::make_unique<RawSource>(opt.ref, out_w, out_h, bitdepth);
+            dist_src = std::make_unique<RawSource>(opt.dist, out_w, out_h, bitdepth);
         } else if (image) {
             const ImageColorSpec ref_spec = image_color_spec(ref_info, opt, true, image_hdr);
             const ImageColorSpec dist_spec = image_color_spec(dist_info, opt, false, image_hdr);
@@ -3097,28 +3299,37 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
                 ffmpeg, opt.dist, out_w, out_h, from_utf8(pix_fmt), dist_spec, image_hdr,
                 dist_info.width != out_w || dist_info.height != out_h,
                 needs_rgb_expand(dist_info.pix_fmt), is_high_bit_pix_fmt(dist_info.pix_fmt));
-            ref_src = new PipeSource(ref_cmd, out_w, out_h, bitdepth);
-            dist_src = new PipeSource(dist_cmd, out_w, out_h, bitdepth);
+            ref_src = std::make_unique<PipeSource>(ref_cmd, out_w, out_h, bitdepth);
+            dist_src = std::make_unique<PipeSource>(dist_cmd, out_w, out_h, bitdepth);
         } else {
             std::wstring ref_cmd = build_ffmpeg_command(
-                ffmpeg, opt.ref, out_w, out_h, from_utf8(pix_fmt), opt.trim_start, opt.trim_dur,
-                ref_info.width != out_w || ref_info.height != out_h || bitdepth != ref_info.bitdepth);
+                ffmpeg, opt.ref, ref_info, out_w, out_h, from_utf8(pix_fmt), opt.trim_start, opt.trim_dur,
+                ref_info.width != out_w || ref_info.height != out_h || bitdepth != ref_info.bitdepth,
+                hwaccel);
             std::wstring dist_cmd = build_ffmpeg_command(
-                ffmpeg, opt.dist, out_w, out_h, from_utf8(pix_fmt), opt.trim_start, opt.trim_dur,
-                dist_info.width != out_w || dist_info.height != out_h || bitdepth != dist_info.bitdepth);
-            ref_src = new PipeSource(ref_cmd, out_w, out_h, bitdepth);
-            dist_src = new PipeSource(dist_cmd, out_w, out_h, bitdepth);
+                ffmpeg, opt.dist, dist_info, out_w, out_h, from_utf8(pix_fmt), opt.trim_start, opt.trim_dur,
+                dist_info.width != out_w || dist_info.height != out_h || bitdepth != dist_info.bitdepth,
+                hwaccel);
+            ref_src = std::make_unique<PipeSource>(ref_cmd, out_w, out_h, bitdepth);
+            dist_src = std::make_unique<PipeSource>(dist_cmd, out_w, out_h, bitdepth);
         }
 
         std::vector<uint8_t> ref_buf, dist_buf;
-        unsigned index = 0;
         auto started = std::chrono::steady_clock::now();
         while (true) {
-            bool r1 = ref_src->read(ref_buf);
-            bool r2 = dist_src->read(dist_buf);
-            if (!r1 && !r2) break;
-            if (r1 != r2)
-                throw std::runtime_error("reference and distorted frame counts differ");
+            const auto r1 = ref_src->read(ref_buf);
+            const auto r2 = dist_src->read(dist_buf);
+            if (r1 == FrameSource::ReadResult::Eof && r2 == FrameSource::ReadResult::Eof) {
+                ref_src->close();
+                dist_src->close();
+                break;
+            }
+            if (r1 != r2) {
+                if (r1 == FrameSource::ReadResult::Eof) ref_src->close();
+                if (r2 == FrameSource::ReadResult::Eof) dist_src->close();
+                throw DecodeFailure("reference and distorted frame counts differ at frame " +
+                                    std::to_string(index));
+            }
 
             VmafPicture ref_pic{}, dist_pic{};
 #if defined(VMAFX_ENABLE_CUDA)
@@ -3161,18 +3372,22 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
             }
         }
 
-        if (index == 0) throw std::runtime_error("no frames decoded");
+        if (index == 0) throw DecodeFailure("no frames decoded");
         ret = vmaf_read_pictures(ctx, nullptr, nullptr, index);
         if (ret != 0) throw std::runtime_error("flush failed: " + std::to_string(ret));
 
+        const unsigned score_step = opt.subsample > 1 ? opt.subsample : 1;
         std::vector<double> scores;
-        scores.reserve(index);
-        for (unsigned i = 0; i < index; ++i) {
+        std::vector<unsigned> score_indices;
+        scores.reserve((index + score_step - 1) / score_step);
+        score_indices.reserve(scores.capacity());
+        for (unsigned i = 0; i < index; i += score_step) {
             double s = 0;
             ret = vmaf_score_at_index(ctx, model, &s, i);
             if (ret != 0) throw std::runtime_error("score_at_index(" + std::to_string(i) +
                                                    ") failed: " + std::to_string(ret));
             scores.push_back(s);
+            score_indices.push_back(i);
         }
 
         double mean = 0, mn = 0, mx = 0, hm = 0;
@@ -3208,10 +3423,10 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
             out << "  \"height\": " << out_h << ",\n";
             out << "  \"bitdepth\": " << bitdepth << ",\n";
             out << "  \"frames\": [\n";
-            for (unsigned i = 0; i < index; ++i) {
-                out << "    {\"frameNum\": " << i << ", \"metrics\": {\"vmaf\": "
+            for (size_t i = 0; i < scores.size(); ++i) {
+                out << "    {\"frameNum\": " << score_indices[i] << ", \"metrics\": {\"vmaf\": "
                     << std::fixed << std::setprecision(6) << scores[i] << "}}";
-                if (i + 1 != index) out << ",";
+                if (i + 1 != scores.size()) out << ",";
                 out << "\n";
             }
             out << "  ],\n";
@@ -3232,6 +3447,7 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
         }
 
         std::cout << "{\"event\":\"result\",\"frames\":" << index
+                  << ",\"scored_frames\":" << scores.size()
                   << ",\"kind\":\"" << kind << "\""
                   << ",\"backend\":\"" << backend_name
                   << "\",\"decode\":\"" << decode_name
@@ -3244,47 +3460,32 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name)
         }
         std::cout << ",\"json\":\"" << json_escape(to_utf8(opt.json)) << "\"}" << std::endl;
 
-        ref_src->close();
-        dist_src->close();
-        delete ref_src;
-        delete dist_src;
-        vmaf_model_destroy(model);
-        int close_ret = vmaf_close(ctx);
-#if defined(VMAFX_ENABLE_CUDA) || defined(VMAFX_ENABLE_SYCL) || defined(VMAFX_ENABLE_HIP)
-        if (use_gpu && gpu_state && close_ret == 0) {
-#if defined(VMAFX_ENABLE_CUDA)
-            vmaf_cuda_state_free(gpu_state);
-#elif defined(VMAFX_ENABLE_SYCL)
-            vmaf_sycl_state_free(&gpu_state);
-#else
-            vmaf_hip_state_free(&gpu_state);
-#endif
-        }
-#endif
         return 0;
-    } catch (...) {
-        if (ref_src) { ref_src->close(); delete ref_src; }
-        if (dist_src) { dist_src->close(); delete dist_src; }
-        vmaf_model_destroy(model);
-        int close_ret = vmaf_close(ctx);
-#if defined(VMAFX_ENABLE_CUDA) || defined(VMAFX_ENABLE_SYCL) || defined(VMAFX_ENABLE_HIP)
-        if (use_gpu && gpu_state && close_ret == 0) {
-#if defined(VMAFX_ENABLE_CUDA)
-            vmaf_cuda_state_free(gpu_state);
-#elif defined(VMAFX_ENABLE_SYCL)
-            vmaf_sycl_state_free(&gpu_state);
-#else
-            vmaf_hip_state_free(&gpu_state);
-#endif
-        }
-#endif
-        throw;
+    } catch (const DecodeFailure &e) {
+        const std::string detail = session.abort_decoders();
+        throw DecodeFailure(std::string(e.what()) + detail, index);
     }
 }
 
 static int do_score(const ScoreOptions &opt)
 {
     ScoreOptions local = opt;
+    if (local.hwaccel != L"none" && local.hwaccel != L"auto" &&
+        local.hwaccel != L"qsv" && local.hwaccel != L"d3d11va")
+        throw std::runtime_error("--hwaccel must be none, auto, qsv or d3d11va");
+    if (local.decode_cuda && local.hwaccel != L"none")
+        throw std::runtime_error("--decode cuda cannot be combined with --hwaccel auto/qsv/d3d11va");
+    if (!local.backend.empty() && local.backend != "auto") {
+        if (local.backend == "cpu") {
+            local.gpu_off = true;
+        } else {
+            if (local.backend != kGpuBackend)
+                throw std::runtime_error("--backend " + local.backend +
+                                         " is unavailable in this " + kGpuBackend + " build");
+            if (local.gpu_off)
+                throw std::runtime_error("--gpu-off conflicts with --backend " + local.backend);
+        }
+    }
     if (!local.raw) {
         const bool ref_image = is_image_path(local.ref);
         const bool dist_image = is_image_path(local.dist);
@@ -3305,6 +3506,12 @@ static int do_score(const ScoreOptions &opt)
     }
 #ifdef VMAFX_ZEROCOPY_CUDA
     if (local.decode_cuda && !local.raw && !local.gpu_off) {
+        // An explicitly selected adapter is part of the user's requested
+        // configuration, not a zero-copy capability hint. Validate it before
+        // compatibility checks can route the run to pipe decode and hide a bad
+        // device ordinal. Unsupported codecs/formats still use the normal pipe
+        // fallback after a valid device has been confirmed.
+        if (local.cuda_device_explicit) validate_cuda_decode_device(local);
         try {
             return do_score_cuda_zero(local);
         } catch (const ZeroCopyUnavailable &e) {
@@ -3313,7 +3520,42 @@ static int do_score(const ScoreOptions &opt)
         }
     }
 #endif
-    return do_score_pipe(local, local.raw ? "raw" : (local.image ? "image" : "pipe"));
+
+    if (local.raw || local.image)
+        return do_score_pipe(local, local.raw ? "raw" : "image");
+
+    std::vector<HwAccel> candidates;
+    if (local.hwaccel == L"none") {
+        candidates.push_back(HwAccel::None);
+    } else if (local.hwaccel == L"auto") {
+        candidates = {HwAccel::Qsv, HwAccel::D3d11va, HwAccel::None};
+    } else if (local.hwaccel == L"qsv") {
+        candidates = {HwAccel::Qsv, HwAccel::None};
+    } else if (local.hwaccel == L"d3d11va") {
+        candidates = {HwAccel::D3d11va, HwAccel::None};
+    } else {
+        throw std::runtime_error("--hwaccel must be none, auto, qsv or d3d11va");
+    }
+
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const HwAccel hw = candidates[i];
+        const char *name = hw == HwAccel::Qsv ? "qsv" :
+                           hw == HwAccel::D3d11va ? "d3d11va" : "pipe";
+        try {
+            return do_score_pipe(local, name, hw);
+        } catch (const DecodeFailure &e) {
+            if (hw == HwAccel::None || i + 1 == candidates.size()) throw;
+            std::cerr << "warning: " << name << " decode failed: " << e.what()
+                      << "; discarding this scoring pass and retrying from frame 0\n";
+            // A decoder that fails after submitting pictures must restart with
+            // software decode, rather than trying to continue a partial pass.
+            if (e.decoded_frames > 0) {
+                candidates.resize(i + 2);
+                candidates[i + 1] = HwAccel::None;
+            }
+        }
+    }
+    throw std::runtime_error("no decode candidate was run");
 }
 
 // ---------------------------------------------------------------------------
@@ -3579,6 +3821,7 @@ static int wmain_impl(int argc, wchar_t **argv)
         else if (a == L"--raw") opt.raw = true;
         else if (a == L"--image") opt.image = true;
         else if (a == L"--keep-dynamic-hdr") opt.keep_dynamic_hdr = true;
+        else if (a == L"--hwaccel") opt.hwaccel = need_value(i, argc, argv);
         else if (a == L"--width") opt.width = std::stoi(need_value(i, argc, argv));
         else if (a == L"--height") opt.height = std::stoi(need_value(i, argc, argv));
         else if (a == L"--bitdepth") opt.bitdepth = std::stoi(need_value(i, argc, argv));
@@ -3598,7 +3841,10 @@ static int wmain_impl(int argc, wchar_t **argv)
             else if (v == L"pipe") opt.decode_cuda = false;
             else throw std::runtime_error("--decode must be cuda or pipe");
         }
-        else if (a == L"--cuda-device") opt.cuda_device = need_value(i, argc, argv);
+        else if (a == L"--cuda-device") {
+            opt.cuda_device = need_value(i, argc, argv);
+            opt.cuda_device_explicit = true;
+        }
         else if (a == L"--device") opt.device = std::stoi(need_value(i, argc, argv));
         else if (a == L"--scale") {
             std::wstring v = need_value(i, argc, argv);

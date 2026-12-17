@@ -75,7 +75,7 @@ while (pending.size() > max_in_flight) {
 | trim / 尺寸不一致 / 奇数尺寸 | 否 | 回退 pipe |
 | 请求位深与输入位深不一致 | 否 | 回退 pipe |
 
-回退不是错误：`ZeroCopyUnavailable` 会被 `do_score` 捕获，改走 FFmpeg 管道并继续输出结果。回退时 JSON 的 `decode` 为 `pipe`；零拷贝成功时为 `cuda`。
+回退不是错误：`ZeroCopyUnavailable` 会被 `do_score` 捕获，改走 FFmpeg 管道并继续输出结果。回退时 JSON 的 `decode` 为 `pipe`；零拷贝成功时为 `cuda`。如果显式传入 `--cuda-device`，评分器会先验证该设备；无效设备是硬错误，不会被 pipe 回退掩盖。设备有效但编解码器/格式不支持零拷贝时，仍按原策略回退。
 
 ## 前置条件
 
@@ -90,7 +90,7 @@ while (pending.size() > max_in_flight) {
   - `libgcc_s_seh-1.dll`、`libstdc++-6.dll`、`libwinpthread-1.dll`
   - `avcodec-63.dll` 等 FFmpeg 8 运行库（可在 FFmpeg 目录或 PATH 中）
 
-`ScorerRunner.ZeroCopyScorerReady` 会检查 zc exe、`libvmafx-1.dll`、`libzimg-2.dll`，以及 `avcodec-63.dll` 是否可找到；缺一就回退旧 CUDA / CPU，避免子进程启动即失败。
+`ScorerRunner.ZeroCopyScorerReady` 检查 zc exe、`libvmafx-1.dll` 和 `libzimg-2.dll`。`avcodec-63.dll` 等 FFmpeg shared DLL 由宿主 FFmpeg 目录提供，不随插件分发；如果零拷贝 scorer 因缺少或版本不匹配而无法启动，插件在设备探测时会尝试 `vmafx-score-cuda.exe` 并将后续评分固定到该传统 CUDA scorer。
 
 ## 构建
 

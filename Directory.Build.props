@@ -1,5 +1,13 @@
 <Project>
   <PropertyGroup>
+    <Version>0.3.0</Version>
+    <AssemblyVersion>0.3.0.0</AssemblyVersion>
+    <FileVersion>0.3.0.0</FileVersion>
+    <InformationalVersion>0.3.0</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <!-- Match the LakeUI NuGet fallback declared by the latest supported FFmpegFreeUI release (6.6.11). -->
+    <LakeUIVersion>5.501</LakeUIVersion>
+    <LakeUICommit>3753802ddbfec5ae8b3c3ca3625ee93f75b5b886</LakeUICommit>
     <!-- 默认把 LakeUI 克隆到 external/LakeUI；也可以在命令行传 -p:LakeUIProject=... -->
     <LakeUIProject Condition="'$(LakeUIProject)' == ''">$(MSBuildThisFileDirectory)external\LakeUI\LakeUI\LakeUI.vbproj</LakeUIProject>
     <!-- 运行时资源包；没有时插件仍可编译，但首次运行需要外部 Plugin/VmafxBridge 目录。 -->

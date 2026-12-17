@@ -6,6 +6,7 @@ Imports System.Text
 Imports System.Text.Json
 Imports System.Text.RegularExpressions
 Imports System.Threading
+Imports System.Diagnostics
 Imports System.Windows.Forms
 Imports LakeUI
 
@@ -173,10 +174,12 @@ Public Class VmafxQualityForm
 
     Private Sub VmafxQualityForm_Load(sender As Object, e As EventArgs) Handles MyBase.Load
         最后评测记录 = ""
-        BackColor = Color.FromArgb(24, 24, 24)
-        ModernPanel1.BackColor = Color.FromArgb(24, 24, 24)
-        ModernPanel1.BackColor1 = Color.FromArgb(24, 24, 24)
-        ModernPanel1.OverlayColor = Color.FromArgb(225, 10, 10, 10)
+        ' Keep the page root transparent.  The host theme owns the form
+        ' background; a fixed dark root here would reintroduce the light-theme
+        ' strip around the embedded page.
+        ModernPanel1.BackColor = Color.Transparent
+        ModernPanel1.BackColor1 = Color.Transparent
+        ModernPanel1.OverlayColor = Color.Transparent
         初始化控件()
         Dim 首次模型刷新 = 刷新Vmaf模型列表Async(False)
         初始化加速后端()
@@ -189,7 +192,7 @@ Public Class VmafxQualityForm
         MB_检测后端.ForeColor = Color.White
         MB_检测后端.BorderSize = 1
         MB_检测后端.BorderColor = Color.FromArgb(100, 100, 100)
-        Dim 界面缩放 = DeviceDpi / 96.0R
+        Dim 界面缩放 = CDbl(获取Dpi比例())
         MCB_模型选择.Dock = DockStyle.None
         MCB_模型选择.Location = New Point(CInt(130 * 界面缩放), CInt(10 * 界面缩放))
         MCB_模型选择.Size = New Size(CInt(350 * 界面缩放), CInt(32 * 界面缩放))
@@ -210,8 +213,41 @@ Public Class VmafxQualityForm
             AddHandler 页面宿主窗体.FormClosing, AddressOf 页面宿主窗体_FormClosing
         End If
         恢复页面状态()
-        _主题更改处理 = Sub(s, args) 刷新全部评分颜色()
+        应用页面主题()
+        _主题更改处理 = AddressOf 主题已更改
         AddHandler BridgeTheme.主题已更改, _主题更改处理
+    End Sub
+
+    Private Sub 应用页面主题()
+        Try
+            ModernPanel1.BackColor = Color.Transparent
+            ModernPanel1.BackColor1 = Color.Transparent
+            ModernPanel1.OverlayColor = Color.Transparent
+            BridgeTheme.应用当前主题到窗体(Me)
+            同步嵌入背景色()
+            Invalidate(True)
+        Catch ex As Exception
+            ScorerLog.Write("WARN", "应用质量评测页主题失败", ex, "VmafxQualityForm")
+        End Try
+    End Sub
+
+    Friend Sub 同步嵌入背景色()
+        If TopLevel Then Return
+
+        Dim parentControl = Parent
+        While parentControl IsNot Nothing
+            Dim parentBackColor = parentControl.BackColor
+            If parentBackColor.A = Byte.MaxValue Then
+                BackColor = parentBackColor
+                Return
+            End If
+            parentControl = parentControl.Parent
+        End While
+    End Sub
+
+    Private Sub 主题已更改(sender As Object, e As EventArgs)
+        应用页面主题()
+        刷新全部评分颜色()
     End Sub
 
     Private Sub 质量评测关闭(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
@@ -260,6 +296,7 @@ Public Class VmafxQualityForm
             MCB_加速后端.Items.Add(ScorerRun.BackendDisplayName(ScorerRun.BackendCuda))
             MCB_加速后端.Items.Add(ScorerRun.BackendDisplayName(ScorerRun.BackendHip))
             MCB_加速后端.Items.Add(ScorerRun.BackendDisplayName(ScorerRun.BackendSycl))
+            MCB_加速后端.Items.Add(ScorerRun.BackendDisplayName(ScorerRun.BackendIntelLowLoad))
             MCB_加速后端.SelectedIndex = 0
             MCB_显卡.Items.Clear()
             MCB_显卡.Items.Add("CPU")
@@ -305,16 +342,7 @@ Public Class VmafxQualityForm
     End Sub
 
     Private Function 获取选择的后端() As String
-        Select Case MCB_加速后端.SelectedIndex
-            Case 1
-                Return ScorerRun.BackendCuda
-            Case 2
-                Return ScorerRun.BackendHip
-            Case 3
-                Return ScorerRun.BackendSycl
-            Case Else
-                Return ScorerRun.BackendCpu
-        End Select
+        Return ScorerBackendPolicy.SelectionBackend(MCB_加速后端.SelectedIndex)
     End Function
 
     Private Async Sub 加速后端已更改(sender As Object, e As EventArgs)
@@ -344,14 +372,18 @@ Public Class VmafxQualityForm
         正在检测后端 = True
         MB_检测后端.Enabled = False
         MCB_加速后端.Enabled = False
+        Dim backend As String = 加速后端
         Try
-            Dim backend = 获取选择的后端()
+            backend = 获取选择的后端()
             加速后端 = backend
             Dim err As String = ""
             Dim devices As List(Of GpuDeviceInfo) = Nothing
-            If backend = ScorerRun.BackendCpu Then
+            If ScorerBackendPolicy.UsesCpuScoring(backend) Then
                 devices = New List(Of GpuDeviceInfo) From {
-                    New GpuDeviceInfo With {.Index = 0, .Name = "CPU（软件评分）"}
+                    New GpuDeviceInfo With {.Index = 0,
+                        .Name = If(backend = ScorerRun.BackendIntelLowLoad,
+                                   "自动解码：Intel QSV → D3D11VA → 软件；CPU 评分",
+                                   "CPU（软件评分）")}
                 }
             Else
                 ' 设备枚举会启动评分器进程，放到线程池，避免卡住页面。
@@ -389,21 +421,29 @@ Public Class VmafxQualityForm
             If backend = ScorerRun.BackendCpu Then
                 HtmlColorLabel_加速提示.ForeColor = Color.FromArgb(145, 145, 145)
                 HtmlColorLabel_加速提示.Text = "无加速：VMAF 由 CPU 评分"
+            ElseIf backend = ScorerRun.BackendIntelLowLoad Then
+                HtmlColorLabel_加速提示.ForeColor = Color.YellowGreen
+                HtmlColorLabel_加速提示.Text = "已选择核显低负载 · Intel 硬解自动回退；VMAF 始终由 CPU 评分"
             ElseIf devices.Count > 0 AndAlso String.IsNullOrWhiteSpace(err) Then
                 HtmlColorLabel_加速提示.ForeColor = Color.YellowGreen
                 HtmlColorLabel_加速提示.Text = "已选择 " & ScorerRun.BackendDisplayName(backend) & " · " & devices(0).DisplayText
             Else
+                Dim userError = If(String.IsNullOrWhiteSpace(err), "未检测到设备", PluginErrorMessages.ToUserMessage(err, "GPU backend detection"))
                 HtmlColorLabel_加速提示.ForeColor = Color.IndianRed
                 HtmlColorLabel_加速提示.Text = ScorerRun.BackendDisplayName(backend) & " 不可用：" &
-                    If(String.IsNullOrWhiteSpace(err), "未检测到设备", err)
+                    userError
+                If Not String.IsNullOrWhiteSpace(err) Then
+                    写插件日志("WARN", $"后端不可用 backend={backend} error={err}")
+                End If
             End If
 
             If showTip AndAlso Not String.IsNullOrWhiteSpace(err) Then
-                ExFloatingTip(MCB_加速后端, err, 3000)
+                ExFloatingTip(MCB_加速后端, PluginErrorMessages.ToUserMessage(err, "GPU backend detection"), 3000)
             End If
         Catch ex As Exception
             HtmlColorLabel_加速提示.ForeColor = Color.IndianRed
-            HtmlColorLabel_加速提示.Text = "后端检测失败：" & ex.Message
+            HtmlColorLabel_加速提示.Text = PluginErrorMessages.FromException(ex, "GPU backend detection")
+            写插件日志("ERROR", $"后端检测失败 backend={backend} error={ex.Message}", ex)
         Finally
             正在检测后端 = False
             MB_检测后端.Enabled = True
@@ -415,6 +455,11 @@ Public Class VmafxQualityForm
         If 加速后端 = ScorerRun.BackendCpu Then
             HtmlColorLabel_加速提示.ForeColor = Color.FromArgb(145, 145, 145)
             HtmlColorLabel_加速提示.Text = "无加速：VMAF 由 CPU 评分"
+            Return
+        End If
+        If 加速后端 = ScorerRun.BackendIntelLowLoad Then
+            HtmlColorLabel_加速提示.ForeColor = Color.YellowGreen
+            HtmlColorLabel_加速提示.Text = "已选择核显低负载 · Intel 硬解自动回退；VMAF 始终由 CPU 评分"
             Return
         End If
         Dim devices As List(Of GpuDeviceInfo) = Nothing
@@ -437,7 +482,7 @@ Public Class VmafxQualityForm
             Dim query = Await 获取FFmpegVmaf模型列表Async()
             If IsDisposed Then Return
             If 检查其他模型 AndAlso query.错误信息 <> "" Then
-                ExFloatingTip(MCB_模型选择, $"检查其他 VMAF 模型失败：{query.错误信息}", 3000)
+                ExFloatingTip(MCB_模型选择, "检查其他 VMAF 模型失败：" & PluginErrorMessages.ToUserMessage(query.错误信息, "VMAF model discovery"), 3000)
                 Return
             End If
 
@@ -469,7 +514,7 @@ Public Class VmafxQualityForm
                                   "未检测到可用的其他 VMAF 模型"))
             End If
         Catch ex As Exception When 检查其他模型
-            If Not IsDisposed Then ExFloatingTip(MCB_模型选择, $"检查其他 VMAF 模型失败：{ex.Message}", 3000)
+            If Not IsDisposed Then ExFloatingTip(MCB_模型选择, "检查其他 VMAF 模型失败：" & PluginErrorMessages.FromException(ex, "VMAF model discovery"), 3000)
         Finally
             正在刷新Vmaf模型列表 = False
             If Not IsDisposed Then
@@ -585,7 +630,8 @@ Public Class VmafxQualityForm
             result.支持Cuda = False
             Return result
         Catch ex As Exception
-            result.错误信息 = ex.Message
+            PluginLog.Write("ERROR", "VMAF 模型列表读取失败: " & ex.Message, ex, "VmafxQualityForm")
+            result.错误信息 = PluginErrorMessages.ToUserMessage(ex.Message, "VMAF model discovery")
             Return result
         End Try
     End Function
@@ -690,7 +736,7 @@ Public Class VmafxQualityForm
 
     Private Shared Function 解析AutoVmaf模型(items As IEnumerable(Of VmafModelDisplayItem), width As Integer, height As Integer, fps As Double, ByRef note As String, Optional isHdr As Boolean = False) As VmafModelDisplayItem
         If width <= 0 OrElse height <= 0 Then Throw New InvalidOperationException("无法读取原视频尺寸，不能自动选择 VMAF 模型。请检查原视频或手动选择模型。")
-        Dim is4K = Math.Max(width, height) >= 3840
+        Dim is4K = Math.Max(width, height) > 2560 OrElse Math.Min(width, height) > 1440
         Dim highFrameRate = Double.IsFinite(fps) AndAlso fps >= 48
         Dim candidates = If(items, Enumerable.Empty(Of VmafModelDisplayItem)()).
             Where(Function(x) Not x.IsAuto AndAlso Not x.IsLocal AndAlso Not x.IsCheckOtherModels AndAlso Not x.IsOtherModel AndAlso Not x.IsNonNeg AndAlso Not x.UseCuda AndAlso x.IsRuntimeDetected AndAlso x.Is4K = is4K).ToList()
@@ -935,7 +981,7 @@ Public Class VmafxQualityForm
                     result.Add(raw)
                 End If
             Catch ex As Exception
-                ExFloatingTip(UltraDetailListView1, $"读取路径失败：{ex.Message}", 2200)
+                ExFloatingTip(UltraDetailListView1, "读取路径失败：" & PluginErrorMessages.FromException(ex, "file list path"), 2200)
             End Try
         Next
 
@@ -1012,6 +1058,8 @@ Public Class VmafxQualityForm
         Dim overwriteDecision = 获取覆盖已有成绩决策(itemsToRun, metrics)
         If overwriteDecision = 覆盖已有成绩决策.取消任务 Then Exit Sub
 
+        Dim 总耗时 = Stopwatch.StartNew()
+        写插件日志("INFO", $"评测开始 原视频={引用值(MTB_原视频文件路径.Text)} 文件={String.Join(" | ", itemsToRun.Select(Function(item) 引用值(获取项数据(item).文件路径)))} 指标={String.Join(",", metrics.Select(Function(m) m.ToString()))} 模型={引用值(If(MCB_模型选择.SelectedModelValue, ""))} 后端={加速后端} 设备={加速设备}")
         开始新的评测记录(metrics, itemsToRun)
         正在评测 = True
         取消令牌源 = New CancellationTokenSource()
@@ -1019,15 +1067,21 @@ Public Class VmafxQualityForm
         Dim runStatus = "完成"
         Try
             Await 开始评测Async(取消令牌源.Token, metrics, itemsToRun, overwriteDecision)
+            runStatus = 获取本轮评测状态(metrics, itemsToRun)
         Catch ex As OperationCanceledException
             runStatus = "已取消"
             追加评测记录("评测已取消")
             标记未完成项为已取消(metrics)
         Catch ex As Exception
             runStatus = "失败"
-            追加评测记录($"评测异常：{ex.Message}")
+            写插件日志("ERROR", "评测主流程失败: " & ex.Message, ex)
+            Dim userMessage = PluginErrorMessages.ToUserMessage(ex.Message, "quality evaluation")
+            追加评测记录("评测未能完成：" & userMessage)
+            ExFloatingTip(MB_开始评测, userMessage, 4000)
         Finally
             结束当前评测记录(runStatus, metrics, itemsToRun)
+            总耗时.Stop()
+            写插件日志("INFO", $"评测结束 状态={runStatus} 耗时={总耗时.ElapsedMilliseconds}ms")
             清理当前进程()
             取消令牌源?.Dispose()
             取消令牌源 = Nothing
@@ -1037,6 +1091,26 @@ Public Class VmafxQualityForm
             刷新图表()
         End Try
     End Sub
+
+    Private Function 获取本轮评测状态(metrics As IEnumerable(Of 指标类型), items As IEnumerable(Of UltraDetailListView.ListItem)) As String
+        Dim hasSuccess = False
+        Dim hasFailure = False
+        For Each item In items
+            Dim data = 获取项数据(item)
+            For Each metric In metrics
+                Dim result As 指标结果数据 = Nothing
+                If Not data.指标结果.TryGetValue(metric, result) OrElse result Is Nothing Then
+                    hasFailure = True
+                ElseIf result.成功 Then
+                    hasSuccess = True
+                Else
+                    hasFailure = True
+                End If
+            Next
+        Next
+        If hasFailure Then Return If(hasSuccess, "部分失败", "失败")
+        Return "完成"
+    End Function
 
     Private Function 验证评测参数() As Boolean
         If String.IsNullOrWhiteSpace(MTB_原视频文件路径.Text) Then
@@ -1061,7 +1135,7 @@ Public Class VmafxQualityForm
                 ExFloatingTip(MCB_模型选择, "本地 VMAF 模型文件不存在或不是 JSON 文件", 2200)
                 Return False
             End If
-            If 加速后端 <> ScorerRun.BackendCpu AndAlso 加速设备 < 0 Then
+            If Not ScorerBackendPolicy.UsesCpuScoring(加速后端) AndAlso 加速设备 < 0 Then
                 ExFloatingTip(MCB_显卡, $"{ScorerRun.BackendDisplayName(加速后端)} 未检测到可用显卡，请重新检测或切回 CPU", 2600)
                 Return False
             End If
@@ -1140,6 +1214,7 @@ Public Class VmafxQualityForm
             MB_开始评测,
             $"检测到 {overwriteCount} 个已勾选项目已经有成绩。请选择是否覆盖已有对应成绩；点其他地方将取消本次任务。",
             {"确认覆盖", "不覆盖"},
+            Nothing,
             MsgBoxStyle.Question,
             1)
         Select Case result
@@ -1199,6 +1274,18 @@ Public Class VmafxQualityForm
         If line Is Nothing Then Exit Sub
         追加评测记录(line)
     End Sub
+
+    ' 向 plugin.log 写入一条带级别和模块名的结构化日志。
+    Private Sub 写插件日志(level As String, message As String, Optional ex As Exception = Nothing)
+        PluginLog.Write(level, message, ex, "VmafxQualityForm")
+    End Sub
+
+    ' 日志键值中出现的路径若包含空格，用双引号包裹，便于日志解析。
+    Private Shared Function 引用值(value As String) As String
+        Dim v = If(value, "")
+        If v.Contains(" ") Then Return """" & v & """"
+        Return v
+    End Function
 
     Private Sub 追加最终成绩记录(metrics As IEnumerable(Of 指标类型), items As IEnumerable(Of UltraDetailListView.ListItem))
         追加评测记录("")
@@ -1323,18 +1410,7 @@ Public Class VmafxQualityForm
             MCB_模型选择.SelectedIndex = MCB_模型选择.FirstModelIndex
             MCB_Pooling.Text = state.Pooling
             MCB_SubSample.Text = state.SubSample
-            Dim restoredBackend = If(state.加速后端, ScorerRun.BackendCpu).Trim().ToLowerInvariant()
-            Dim restoredIndex = 0
-            Select Case restoredBackend
-                Case ScorerRun.BackendCuda
-                    restoredIndex = 1
-                Case ScorerRun.BackendHip
-                    restoredIndex = 2
-                Case ScorerRun.BackendSycl
-                    restoredIndex = 3
-                Case Else
-                    restoredIndex = 0
-            End Select
+            Dim restoredIndex = ScorerBackendPolicy.SelectionIndex(state.加速后端)
             待恢复设备 = state.加速设备
             MCB_加速后端.SelectedIndex = restoredIndex
             For Each metric In 全部指标
@@ -1406,8 +1482,10 @@ Public Class VmafxQualityForm
             Catch ex As OperationCanceledException When token.IsCancellationRequested
                 Throw
             Catch ex As Exception
-                本轮Vmaf错误 = $"VMAF 模型准备失败：{ex.Message}"
+                写插件日志("ERROR", "VMAF 模型准备失败: " & ex.Message, ex)
+                本轮Vmaf错误 = "VMAF 模型准备失败：" & PluginErrorMessages.ToUserMessage(ex.Message, "VMAF model preparation")
                 本轮Vmaf说明 = 本轮Vmaf错误
+                写插件日志("WARN", $"模型解析失败 model={引用值(If(本轮Vmaf模型?.ModelValue, ""))} error={ex.Message}")
             End Try
             追加评测记录(本轮Vmaf说明)
         End If
@@ -1489,6 +1567,7 @@ Public Class VmafxQualityForm
         追加评测记录("")
         追加评测记录($"文件：{distorted}")
         追加评测记录($"项目：{获取指标名称(metric)}")
+        Dim 项耗时 = Stopwatch.StartNew()
         Try
             token.ThrowIfCancellationRequested()
             Dim primaryInfo = If(metric = 指标类型.XPSNR, referenceInfo, distortedInfo)
@@ -1509,6 +1588,7 @@ Public Class VmafxQualityForm
                 End If
                 If result.错误信息 <> "" Then
                     追加评测记录($"本项结果：{格式化指标记录(metric, result, "失败")}")
+                    写插件日志("WARN", $"指标完成 file={引用值(distorted)} metric={metric} success=false elapsedMs={项耗时.ElapsedMilliseconds} error={引用值(result.错误信息)}")
                     Return result
                 End If
             End If
@@ -1527,7 +1607,11 @@ Public Class VmafxQualityForm
                     Dim processResult = Await 运行Vmaf评分进程Async(scorerPath, arguments, tempPath, item, result, token)
                     token.ThrowIfCancellationRequested()
                     If processResult.ExitCode <> 0 Then
-                        result.错误信息 = 提取Vmafx错误(processResult.Output)
+                        Dim technicalError = 提取Vmafx错误(processResult.Output)
+                        写插件日志("WARN", $"VMAFx 评分器失败 file={引用值(distorted)} error={technicalError}")
+                        Dim context = "VMAF " & ScorerRun.BackendDisplayName(加速后端)
+                        If 加速后端 = ScorerRun.BackendIntelLowLoad Then context &= "（CPU评分，Intel QSV/D3D11VA 自动硬解并回退）"
+                        result.错误信息 = PluginErrorMessages.ToUserMessage(technicalError, context)
                     Else
                         Dim parsed = 解析指标结果(metric, tempPath, processResult.Output, vmafPool, result.帧间隔)
                         If Not parsed.成功 AndAlso String.IsNullOrWhiteSpace(parsed.错误信息) Then parsed.错误信息 = "未能解析评测结果"
@@ -1536,16 +1620,18 @@ Public Class VmafxQualityForm
                 Finally
                     Try
                         File.Delete(tempPath)
-                    Catch
+                    Catch ex As Exception
+                        ScorerLog.Write("DEBUG", "删除 VMAF 临时文件失败: " & tempPath, ex, "ScorerRunner")
                     End Try
                 End Try
                 追加评测记录($"本项结果：{格式化指标记录(metric, result, "失败")}")
+                写插件日志(If(result.成功, "INFO", "WARN"), $"指标完成 file={引用值(distorted)} metric={metric} success={result.成功.ToString().ToLowerInvariant()} mean={If(result.成功, result.汇总值.ToString("F4", CultureInfo.InvariantCulture), "NA")} elapsedMs={项耗时.ElapsedMilliseconds} error={If(result.错误信息, "")}")
                 Return result
             End If
 
             For Each 优先硬解 In {True, False}
                 token.ThrowIfCancellationRequested()
-                Dim tempPath = Path.Combine(Path.GetTempPath(), $"3fui_quality_{Guid.NewGuid():N}_{metric.ToString().ToLowerInvariant()}.log")
+                Dim tempPath = Path.Combine(Path.GetTempPath(), $"vmafx_quality_{Guid.NewGuid():N}_{metric.ToString().ToLowerInvariant()}.log")
                 Try
                     Dim arguments = 构建指标命令(reference, distorted, metric, startTime, duration, tempPath, referenceInfo, distortedInfo, 优先硬解)
                     If startTime = "" AndAlso duration = "" Then
@@ -1564,7 +1650,9 @@ Public Class VmafxQualityForm
                             End SyncLock
                             Continue For
                         End If
-                        result.错误信息 = 提取错误信息(processResult.Output)
+                        Dim technicalError = 提取错误信息(processResult.Output)
+                        写插件日志("WARN", $"FFmpeg 指标进程失败 file={引用值(distorted)} metric={metric} error={technicalError}")
+                        result.错误信息 = PluginErrorMessages.ToUserMessage(technicalError, metric.ToString())
                     Else
                         Dim parsed = 解析指标结果(metric, tempPath, processResult.Output, vmafPool, result.帧间隔)
                         If Not parsed.成功 AndAlso String.IsNullOrWhiteSpace(parsed.错误信息) Then parsed.错误信息 = "未能解析评测结果"
@@ -1574,18 +1662,20 @@ Public Class VmafxQualityForm
                 Finally
                     Try
                         File.Delete(tempPath)
-                    Catch
+                    Catch ex As Exception
+                        ScorerLog.Write("DEBUG", "删除指标临时文件失败: " & tempPath, ex, "ScorerRunner")
                     End Try
                 End Try
             Next
             追加评测记录($"本项结果：{格式化指标记录(metric, result, "失败")}")
+            写插件日志(If(result.成功, "INFO", "WARN"), $"指标完成 file={引用值(distorted)} metric={metric} success={result.成功.ToString().ToLowerInvariant()} mean={If(result.成功, result.汇总值.ToString("F4", CultureInfo.InvariantCulture), "NA")} elapsedMs={项耗时.ElapsedMilliseconds} error={If(result.错误信息, "")}")
         Catch ex As OperationCanceledException When token.IsCancellationRequested
             result.错误信息 = "已取消"
             追加评测记录("本项结果：已取消")
             Throw
         Catch ex As Exception
-            result.错误信息 = ex.Message
-            追加评测记录($"本项结果：失败，{ex.Message}")
+            result.错误信息 = PluginErrorMessages.FromException(ex, "metric " & metric.ToString())
+            追加评测记录($"本项结果：失败，{result.错误信息}")
         End Try
         Return result
     End Function
@@ -1617,21 +1707,8 @@ Public Class VmafxQualityForm
         }
         If imageMode Then args.Add("--image")
 
-        If 加速后端 <> ScorerRun.BackendCpu Then
-            ' SYCL 构建由 ONEAPI_DEVICE_SELECTOR 选卡，旧评分器不认识 --device。
-            If 加速后端 <> ScorerRun.BackendSycl Then
-                args.Add("--device")
-                args.Add(加速设备.ToString(CultureInfo.InvariantCulture))
-            End If
-            If 加速后端 = ScorerRun.BackendCuda AndAlso Not imageMode Then
-                ' 零拷贝评分器优先走 CUDA 设备帧；静止图片没有视频解码器，
-                ' 走主机解码 + 上传，避免把图片当视频打开。
-                args.Add("--decode")
-                args.Add("cuda")
-                args.Add("--cuda-device")
-                args.Add(加速设备.ToString(CultureInfo.InvariantCulture))
-            End If
-        End If
+        Dim legacyDeviceSelection = ScorerRun.UsesLegacyDeviceSelection(加速后端)
+        args.AddRange(ScorerBackendPolicy.BuildAccelerationArguments(加速后端, 加速设备, imageMode, legacyDeviceSelection))
 
         Dim polygonRate = 解析帧率值(获取FFMetrics帧率参数(distortedInfo))
         Dim startSeconds = 解析秒数(startTime)
@@ -1651,7 +1728,7 @@ Public Class VmafxQualityForm
             args.Add(subsample.ToString(CultureInfo.InvariantCulture))
         End If
 
-        Dim threads = If(加速后端 = ScorerRun.BackendCpu,
+        Dim threads = If(ScorerBackendPolicy.UsesCpuScoring(加速后端),
                          Math.Max(1, Environment.ProcessorCount - 1),
                          0)
         args.Add("--threads")
@@ -1679,16 +1756,8 @@ Public Class VmafxQualityForm
         process.StartInfo.StandardErrorEncoding = Encoding.UTF8
         process.StartInfo.CreateNoWindow = True
         ScorerRun.ConfigureScorerEnvironment(process.StartInfo, scorerPath)
-        If 加速设备 >= 0 Then
-            If 加速后端 = ScorerRun.BackendCuda Then
-                ' 传统 CUDA 评分器通过当前 CUDA 设备初始化；用可见设备列表锁定用户选中的卡。
-                process.StartInfo.EnvironmentVariables("CUDA_VISIBLE_DEVICES") =
-                    加速设备.ToString(CultureInfo.InvariantCulture)
-            ElseIf 加速后端 = ScorerRun.BackendSycl Then
-                process.StartInfo.EnvironmentVariables("ONEAPI_DEVICE_SELECTOR") =
-                    "level_zero:" & 加速设备.ToString(CultureInfo.InvariantCulture)
-            End If
-        End If
+        ScorerBackendPolicy.ConfigureDeviceEnvironment(process.StartInfo, 加速后端, 加速设备,
+                                                       ScorerRun.UsesLegacyDeviceSelection(加速后端))
         For Each argument In arguments
             process.StartInfo.ArgumentList.Add(argument)
         Next
@@ -1753,17 +1822,16 @@ Public Class VmafxQualityForm
                     Dim actualBackend = 获取Json字符串(root, "backend")
                     If Not String.IsNullOrWhiteSpace(actualBackend) Then
                         实际评分后端 = actualBackend
-                        Dim actualName = ScorerRun.BackendDisplayName(actualBackend)
-                        If String.Equals(actualBackend, 加速后端, StringComparison.OrdinalIgnoreCase) Then
-                            HtmlColorLabel_加速提示.ForeColor = Color.YellowGreen
-                            HtmlColorLabel_加速提示.Text = "实际评分：" & actualName
-                        Else
-                            ' HDR 等路径可能回退到 CPU；不要继续显示用户选的 GPU。
-                            HtmlColorLabel_加速提示.ForeColor = Color.IndianRed
-                            HtmlColorLabel_加速提示.Text = "实际评分：" & actualName &
-                                "（已选 " & ScorerRun.BackendDisplayName(加速后端) & "）"
-                        End If
-                        追加FFmpeg输出记录("评分后端：" & actualName)
+                    End If
+                    Dim actualDecode = 获取Json字符串(root, "decode")
+                    If Not String.IsNullOrWhiteSpace(actualBackend) Then
+                        Dim hint = ScorerBackendPolicy.ResultHint(加速后端, actualBackend, actualDecode,
+                                                                 If(加速后端 = ScorerRun.BackendCuda,
+                                                                    ScorerRun.ZeroCopyScorerAvailable, True))
+                        HtmlColorLabel_加速提示.ForeColor = If(ScorerBackendPolicy.IsScoringFallback(加速后端, actualBackend),
+                                                              Color.Orange, Color.YellowGreen)
+                        HtmlColorLabel_加速提示.Text = hint
+                        追加FFmpeg输出记录("评分/解码实际路径：" & hint)
                     End If
                     追加FFmpeg输出记录("评分完成：" & line)
                     Dim metadataScore = 获取Json数字(root, "metadata_score")
@@ -2021,7 +2089,10 @@ Public Class VmafxQualityForm
         Try
             Dim args = $"-v error -select_streams v:0 -show_entries stream=width,height,pix_fmt,avg_frame_rate,r_frame_rate,color_range,color_space,color_primaries,color_transfer,chroma_location -of json {引用参数(file)}"
             Dim probeResult = Await 运行FFprobeAsync(args, token)
-            If probeResult.ExitCode <> 0 OrElse String.IsNullOrWhiteSpace(probeResult.Output) Then Return result
+            If probeResult.ExitCode <> 0 OrElse String.IsNullOrWhiteSpace(probeResult.Output) Then
+                写插件日志("WARN", $"FFprobe 未返回视频流信息 file={引用值(file)} exitCode={probeResult.ExitCode} output={引用值(probeResult.Output)}")
+                Return result
+            End If
 
             Using doc = JsonDocument.Parse(probeResult.Output)
                 Dim streams As JsonElement
@@ -2053,7 +2124,8 @@ Public Class VmafxQualityForm
             End Using
         Catch ex As OperationCanceledException
             Throw
-        Catch
+        Catch ex As Exception
+            写插件日志("WARN", $"FFprobe 信息读取异常 file={引用值(file)} error={ex.Message}", ex)
         End Try
         Return result
     End Function
@@ -2949,7 +3021,7 @@ Public Class VmafxQualityForm
             Clipboard.SetText(scoreText)
             ExFloatingTip(UltraDetailListView1, $"已复制{获取指标名称(metric)}分数：{scoreText}", 1200)
         Catch ex As Exception
-            ExFloatingTip(UltraDetailListView1, $"复制失败：{ex.Message}", 1800)
+            ExFloatingTip(UltraDetailListView1, "复制失败：" & PluginErrorMessages.FromException(ex, "copy score"), 1800)
         End Try
     End Sub
 
@@ -3085,7 +3157,7 @@ Public Class VmafxQualityForm
     End Function
 
     Private Function 获取Dpi比例() As Single
-        Return CSng(DeviceDpi) / 96.0F
+        Return CSng(DeviceDpi) / 96.0F * BridgeSettings.获取宿主界面缩放()
     End Function
 
     Private Sub MB_图表窗口_Click(sender As Object, e As EventArgs) Handles MB_图表窗口.Click

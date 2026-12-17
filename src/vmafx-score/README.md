@@ -12,6 +12,8 @@
 | 旧 CUDA | `-DVMAFX_ENABLE_CUDA` | FFmpeg 软解 → pipe，CUDA 预分配帧 | 零拷贝不可用时的 CUDA 回退 |
 | 零拷贝 CUDA | `-DVMAFX_ENABLE_CUDA -DVMAFX_ZEROCOPY_CUDA` | `h264_cuvid` / `hevc_cuvid` 硬解，设备帧直接导入 VMAFx | SDR + HDR 主力路径；HDR 设备侧转 ICtCp，并输出元数据报告 |
 
+普通 CPU 评分器另外支持 Intel 视频硬解：视频评分可传 `--hwaccel auto`（依次尝试 QSV、D3D11VA、软件解码），也可指定 `qsv` 或 `d3d11va`。此选项只改变 FFmpeg 解码方式，VMAF 计算仍在 CPU；自动模式遇到启动、读帧、非完整帧或退出错误时会从头重试下一条路径。结果的 `decode` 字段报告实际成功路径（`qsv`、`d3d11va` 或 `pipe`）。静态图片不使用此选项。
+
 零拷贝构建额外支持 `--decode cuda`；其他构建会拒绝该参数。零拷贝的帧生命周期、回退矩阵和验证数据见 [`docs/zero-copy.md`](../../docs/zero-copy.md)。
 
 HDR-VMAF 在 CUDA 构建下不再强制 CPU。CUDA 零拷贝路径在设备侧把 10-bit P010 PQ/BT.2020 转成模型要求的 16-bit ICtCp，并按模型显示尺寸缩放（4K → 1080 也在 GPU）；普通 CUDA 构建仍走“主机 zimg 转换 → 上传设备池”。HIP/SYCL 构建现在也启用 GPU 特征路径（`use_gpu = !gpu_off`），输入 10-bit 主机帧由 VMAFx 转成模型 target 后上传设备。
@@ -31,13 +33,16 @@ CUDA 零拷贝路径默认按 Netflix HDR-VMAF 的 format-agnostic 语义走 bas
 以下命令是构建思路，路径按实际 VMAFx 构建产物调整：
 
 ```powershell
-g++ -std=c++17 -O2 -DNDEBUG `
+g++ -std=c++20 -O3 -DNDEBUG -municode -march=x86-64-v3 `
+  -ffunction-sections -fdata-sections -flto -Wl,--gc-sections `
   src/vmafx-score/main.cpp `
   -I<vmafx>/core/include `
   -L<vmafx-build>/src `
   -lvmafx -lvmaf -lzimg `
   -o artifacts/vmafx-score.exe
 ```
+
+`-march=x86-64-v3` 是发布基线（AVX2/BMI2/FMA，对应 Intel Haswell 2013+ / AMD Zen 2017+）；如需兼容更老的 CPU，去掉该 flag 回到 generic x86-64。`scripts/build-vendor-scorer.ps1`（SYCL/HIP）已默认启用同一组优化。
 
 旧 CUDA 构建追加：
 

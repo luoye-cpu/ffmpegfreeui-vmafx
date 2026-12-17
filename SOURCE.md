@@ -13,8 +13,8 @@
 
 | 组件 | 仓库/版本 |
 | --- | --- |
-| FFmpegFreeUI | https://github.com/Lake1059/FFmpegFreeUI ，tag/commit `6.6.5` / `904d26b` |
-| LakeUI | https://github.com/Lake1059/LakeUI ，commit `6a1d806a1bcb5cfd99ace5b8450b42cf077b7823`（5.506） |
+| FFmpegFreeUI | https://github.com/Lake1059/FFmpegFreeUI ，tag `6.6.10` / commit `9f3aa3489866d1357f7009976dd37b748b99c160`；tag `6.6.11` / commit `5a9bdec39f01a467dbe801b75f043b744c1013c8` |
+| LakeUI | https://github.com/Lake1059/LakeUI ，tag `5.501` / commit `3753802ddbfec5ae8b3c3ca3625ee93f75b5b886`；与 FFmpegFreeUI 6.6.11 源码声明的 LakeUI NuGet fallback 同版，commit 由 `Directory.Build.props` 固定 |
 | VMAFx | https://github.com/VMAFx/vmafx ，具体 commit 以 Release 说明为准 |
 | Netflix VMAF | https://github.com/Netflix/VMAF ，模型版本 v1.0.16 / HDR-VMAF v1.1.8 |
 | zimg | https://github.com/sekrit-twc/zimg |

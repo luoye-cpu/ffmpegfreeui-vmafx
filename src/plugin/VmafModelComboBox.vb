@@ -456,6 +456,6 @@ Public Class VmafModelComboBox
     End Function
 
     Private Function DpiScale() As Single
-        Return Math.Max(1.0F, DeviceDpi / 96.0F)
+        Return DeviceDpi / 96.0F * BridgeSettings.获取宿主界面缩放()
     End Function
 End Class

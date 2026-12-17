@@ -44,7 +44,8 @@ Public Class VmafxQualityChartForm
         BridgeTheme.应用当前主题到窗体(当前窗体)
         当前窗体.设置数据源(dataProvider, scoreProvider)
         当前窗体.刷新图表()
-        当前窗体.显示到主窗口中心()
+        Dim hostOwner = If(owner Is Nothing, Nothing, TryCast(owner.TopLevelControl, Form))
+        当前窗体.显示到主窗口中心(hostOwner)
     End Sub
 
     Public Shared Sub 刷新当前图表()
@@ -60,6 +61,13 @@ Public Class VmafxQualityChartForm
     Private Sub VmafxQualityChartForm_Load(sender As Object, e As EventArgs) Handles MyBase.Load
         _主题更改处理 = Sub(s, args) 刷新图表()
         AddHandler BridgeTheme.主题已更改, _主题更改处理
+        Try
+            ModernPanel1.BackColor = Color.Transparent
+            ModernPanel1.BackColor1 = Color.Transparent
+            HostPopupLayout.尝试附加宿主窗体样式(Me, ModernPanel1)
+        Catch ex As Exception
+            ScorerLog.Write("WARN", "应用宿主图表弹窗布局失败", ex, "VmafxQualityChartForm")
+        End Try
     End Sub
 
     Private Sub 窗体关闭(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
@@ -91,8 +99,9 @@ Public Class VmafxQualityChartForm
         Return $"{CLng(Math.Floor(timestamp.TotalHours)):00}:{timestamp.Minutes:00}:{timestamp.Seconds:00}.{timestamp.Milliseconds:000}"
     End Function
 
-    Private Sub 显示到主窗口中心()
-        Dim basis As Form = Owner
+    Private Sub 显示到主窗口中心(preferredOwner As Form)
+        Dim basis As Form = preferredOwner
+        If basis Is Nothing OrElse basis.IsDisposed OrElse basis Is Me Then basis = Owner
         If basis Is Nothing OrElse basis.IsDisposed Then
             Dim host = TryCast(TopLevelControl, Form)
             If host IsNot Nothing AndAlso Not host.IsDisposed Then basis = host

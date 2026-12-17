@@ -2,6 +2,49 @@
 
 日期：2026-12-02
 
+## 当前上游适配目标（2026-12-16）
+
+- 目标宿主已切换到官方 FFmpegFreeUI 6.6.10 x64，源码 commit `9f3aa3489866d1357f7009976dd37b748b99c160`。
+- 已同步 Auto 4K 分档阈值，并为最新宿主新增图表弹窗样式/DisplayRectangle/Padding 生命周期适配；插件通过反射连接宿主 `ThisIsYourWindow`，不依赖宿主 Friend 模块。
+- 本节记录后续 6.6.10 宿主实测结果；下方 0.3.0 原始发布记录及其 6.6.5 成绩保持为历史事实，不视作 6.6.10 验收。
+
+## 维护改进（2026-12-15，尚未单独发布）
+
+- 发布包拆分为两个版本（`build.ps1 -Edition`）：**Standard** = CUDA（零拷贝 + 传统回退）+ Intel SYCL（约 11 MB）；**Full** = Standard + AMD HIP（约 39 MB）。未选中的后端目录不会进入内嵌运行时；Standard 用户界面中 HIP 显示为不可用。
+
+- 插件项目启用 `Option Strict On`；运行时错误和评测失败使用中文友好提示，详细异常与外部进程错误写入插件日志。
+- 新增便携数据模式：在插件 DLL 旁创建 `VmafxBridge-Portable\`，设置、日志与内嵌运行时均保存在该目录，不使用 `%LOCALAPPDATA%`。
+- 补充构建、故障排查和 Authenticode 签名说明，见 [`BUILD.md`](BUILD.md)、[`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) 和下文。
+- 新增“核显低负载（Intel 硬解 + CPU 计算）”选项：自动尝试 QSV、D3D11VA、软件解码；结果提示显示实际解码路径及回退情况。评分器遇到硬解中断会重新启动软件解码，不会混合部分硬解帧与重跑帧。
+- 插件和安装器程序集版本统一为 `0.3.0`；评分器 `--version` 也报告 `0.3.0`。
+- Intel D3D11VA 与软件解码的帧哈希、8/10-bit 评分一致性已验证；自动解码与故障回退覆盖见 [`BUILD.md`](BUILD.md)。
+- 此维护记录不代表已生成或签署新的发布包；本仓库当前构建仍不自动签名。
+
+## Authenticode 签名
+
+签名需要单独取得受信任的代码签名证书。证书及私钥不得提交到仓库或嵌入构建脚本；正式发布时可在安全的发布环境中运行：
+
+```powershell
+$plugin = (Resolve-Path ".\artifacts\plugin\VmafxBridge.3fui.dll").Path
+$timestamp = "http://timestamp.digicert.com"
+signtool sign /fd SHA256 /tr $timestamp /td SHA256 /a $plugin
+
+# 安装器会把 DLL 作为资源内嵌；必须在 DLL 签名后重新发布安装器。
+$signedInstallerDir = ".\artifacts\installer-signed"
+dotnet publish .\src\installer\VmafxBridgeInstaller.csproj `
+  -c Release -r win-x64 --self-contained false `
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=false `
+  "-p:PluginDllPath=$plugin" -o $signedInstallerDir
+if ($LASTEXITCODE -ne 0) { throw "签名版安装器构建失败：$LASTEXITCODE" }
+
+$installer = Join-Path $signedInstallerDir "VmafxBridge-Installer.exe"
+signtool sign /fd SHA256 /tr $timestamp /td SHA256 /a $installer
+signtool verify /pa /all /v $plugin
+signtool verify /pa /all /v $installer
+```
+
+安装器发布并安装后，还应对安装出的 `Plugin\VmafxBridge.3fui.dll` 运行 `signtool verify /pa /all /v`，确认资源确为已签名的 DLL。签名后应重新计算发布校验和，并在干净机器验证签名链、时间戳和安装流程。如使用特定证书，可将 `/a` 替换为证书选择参数，并依据证书供应商提供的安全方式访问私钥。测试用自签名证书需在测试机显式信任，不能作为公开发行的可信签名。
+
 ## 变更
 
 - 弃用上一版的 `VmafxPanel` / `VmafxLakePanel` / `VmafxNativePanel`、宿主原生窗体反射嵌入和 `ffmpeg-shim` 方案；这些文件和工程已删除。
@@ -14,12 +57,14 @@
   - N卡（NVIDIA CUDA）
   - A卡（AMD HIP）
   - I卡（Intel SYCL）
+  - 核显低负载（Intel QSV / D3D11VA 硬解，CPU 评分）
   - 具体显卡下拉框，显示索引、名称、显存
 - 评分链路：
   - PSNR / SSIM / XPSNR 继续走宿主 FFmpeg。
   - VMAF 改走 `vmafx-score`，使用原 3FUI 的 JSON 解析和逐帧数据展示。
   - 模型列表改由 VMAFx 运行时 `models` 目录生成，不再生成 3FUI 的“· CUDA”重复项。
-  - CUDA 锁定 `CUDA_VISIBLE_DEVICES` + `--cuda-device`；HIP 传 `--device`；SYCL 使用 `ONEAPI_DEVICE_SELECTOR` + `sycl-ls`。
+  - CUDA 锁定 `CUDA_VISIBLE_DEVICES` + `--cuda-device`；HIP / 新版 SYCL 传 `--device`；旧版 SYCL 仅兼容其验证过的默认设备。
+  - 核显低负载使用 CPU 评分器，自动按 QSV → D3D11VA → 软件解码回退，并在结果中标出实际路径。
 - 评分器新增 `--device N` 和 `--list-devices`，设备枚举返回 JSON。
 - HDR-VMAF 在 CUDA 后端不再强制 CPU：主机 zimg 将 10-bit 输入转换为模型的 16-bit ICtCp，再上传设备；特征与 pooling 在 GPU 执行。顶部页面在评分完成后显示 scorer 返回的“实际评分”后端；SYCL/HIP 仍回退 CPU 时会明确显示。
 - 核心库新增输入格式与设备池格式分离：`pic_params` 可描述 16-bit 转换目标，同时用 `input_params` 校验 10-bit 主机输入；新增对应 CUDA 回归测试。
@@ -35,7 +80,7 @@
 - HDR-VMAF 3d0h + CUDA：320x180 10-bit PQ 同源 `100.000000`、模糊 `0.000000`；1920x1080 24 帧同源 `99.921276`；均返回 `backend=cuda`，GPU 利用率 39–62%。
 - HDR-VMAF 页面：显式选择 `hdr_vmaf_v1.1.8_3d0h` 后，VMAF 结果 `100.000`，日志显示“评分后端：N卡（NVIDIA CUDA）”，顶部标签变为“实际评分：N卡（NVIDIA CUDA）”。
 - AMD HIP：本机无 AMD GPU，UI 正确提示未检测到设备。
-- Intel SYCL：设备选择逻辑已接好，未在 Intel GPU 上实测。
+- Intel SYCL：设备选择逻辑已接好，未在 Intel GPU 上实测。另已验证 Intel D3D11VA 硬解与软件解码的帧哈希、8/10-bit 评分一致性；QSV 是否可用取决于 FFmpeg 构建、驱动和设备。
 
 ## 限制
 

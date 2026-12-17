@@ -74,13 +74,16 @@ internal static class Program
                     MessageBoxIcon.Information);
             }
 
+            var noDelete = args.Any(value => string.Equals(value, "/nodel", StringComparison.OrdinalIgnoreCase));
+
             var self = Environment.ProcessPath;
-            var cleanupTarget = self;
-            if (!string.IsNullOrEmpty(self))
+            var cleanupTarget = "";
+            if (!noDelete && !string.IsNullOrEmpty(self) && File.Exists(self))
             {
                 try
                 {
-                    // 运行中的 exe 不能直接删除，但可以在同卷改名；优先挪到临时目录，安装目录立即变干净。
+                    // 运行中的 exe 不能直接删除，但可以在同卷改名；优先挪到临时目录，
+                    // 安装目录立即变干净，随后由延迟清理脚本删除退役文件。
                     string retired;
                     try
                     {
@@ -90,20 +93,38 @@ internal static class Program
                     }
                     catch
                     {
+                        // 同卷移动失败时，尝试在原地改名；若仍失败则放弃自删除（安装本身已成功）。
                         retired = self + ".old-" + Guid.NewGuid().ToString("N");
-                        File.Move(self, retired);
+                        try { File.Move(self, retired); } catch { retired = ""; }
                     }
-                    try { File.SetAttributes(retired, FileAttributes.Hidden); } catch { }
-                    cleanupTarget = retired;
-                    Log("retired=" + retired);
+                    if (!string.IsNullOrEmpty(retired))
+                    {
+                        try { File.SetAttributes(retired, FileAttributes.Hidden); } catch { }
+                        cleanupTarget = retired;
+                        Log("retired=" + retired);
+                    }
+                    else
+                    {
+                        Log("self-delete skipped: could not retire running installer");
+                    }
                 }
                 catch (Exception ex)
                 {
                     Log("retire failed: " + ex.Message);
                 }
             }
-            ScheduleDelete(cleanupTarget);
-            Log("scheduled self delete");
+
+            if (!string.IsNullOrEmpty(cleanupTarget))
+            {
+                ScheduleDelete(cleanupTarget);
+                Log("scheduled self delete of " + cleanupTarget);
+            }
+            else
+            {
+                Log("self-delete disabled (/nodel) or installer could not be retired");
+            }
+
+            FlushAndLogInstallerLog("install complete, exit=0");
             return 0;
         }
         catch (Exception ex)
@@ -143,13 +164,36 @@ internal static class Program
         return code;
     }
 
+    private static readonly object LogLock = new object();
+    private static readonly string LogPath = Path.Combine(
+        Path.GetTempPath(),
+        "VmafxBridge-Installer-" + Guid.NewGuid().ToString("N") + ".log");
+
     private static void Log(string message)
     {
         try
         {
-            var path = Environment.GetEnvironmentVariable("VMAFX_INSTALLER_LOG");
-            if (string.IsNullOrEmpty(path)) return;
-            File.AppendAllText(path, DateTime.Now.ToString("HH:mm:ss.fff") + " " + message + Environment.NewLine);
+            var line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + message;
+            lock (LogLock)
+            {
+                File.AppendAllText(LogPath, line + Environment.NewLine);
+            }
+        }
+        catch
+        {
+            // 日志写入失败不应阻断安装。
+        }
+    }
+
+    private static void FlushAndLogInstallerLog(string message)
+    {
+        try
+        {
+            var envPath = Environment.GetEnvironmentVariable("VMAFX_INSTALLER_LOG");
+            if (!string.IsNullOrEmpty(envPath))
+            {
+                File.AppendAllText(envPath, message + Environment.NewLine);
+            }
         }
         catch
         {

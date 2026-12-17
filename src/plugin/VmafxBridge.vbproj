@@ -6,7 +6,7 @@
     <RootNamespace>VmafxBridge</RootNamespace>
     <AssemblyName>VmafxBridge</AssemblyName>
     <OptionExplicit>On</OptionExplicit>
-    <OptionStrict>Off</OptionStrict>
+    <OptionStrict>On</OptionStrict>
     <OptionInfer>On</OptionInfer>
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
@@ -15,8 +15,20 @@
     <Platforms>AnyCPU</Platforms>
   </PropertyGroup>
 
+  <PropertyGroup>
+    <LakeUIDependencyDirectory Condition="'$(LakeUIDependencyDirectory)' == '' And '$(LakeUIAssembly)' != ''">$([System.IO.Path]::GetDirectoryName('$(LakeUIAssembly)'))</LakeUIDependencyDirectory>
+  </PropertyGroup>
+
   <ItemGroup>
-    <ProjectReference Include="$(LakeUIProject)" Condition="Exists('$(LakeUIProject)')" />
+    <ProjectReference Include="$(LakeUIProject)" Condition="'$(LakeUIAssembly)' == '' And Exists('$(LakeUIProject)')" />
+    <Reference Include="LakeUI" Condition="'$(LakeUIAssembly)' != '' And Exists('$(LakeUIAssembly)')">
+      <HintPath>$(LakeUIAssembly)</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <HostDependency Include="$(LakeUIDependencyDirectory)\Vortice*.dll;$(LakeUIDependencyDirectory)\SharpGen*.dll" Condition="'$(LakeUIAssembly)' != '' And '$(LakeUIDependencyDirectory)' != ''" />
+    <Reference Include="@(HostDependency)" Condition="'@(HostDependency)' != ''">
+      <Private>true</Private>
+    </Reference>
     <EmbeddedResource Include="$(RuntimeZip)" Condition="'$(RuntimeZip)' != '' And '$(RuntimeArchive)' == '' And Exists('$(RuntimeZip)')">
       <LogicalName>VmafxBridge.Runtime.zip</LogicalName>
     </EmbeddedResource>
@@ -27,4 +39,5 @@
       <LogicalName>VmafxBridge.7zr.exe</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
+
 </Project>
