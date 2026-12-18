@@ -133,7 +133,7 @@ internal static class Program
         Require(File.ReadAllText(rotationLog + ".2") == "previous" && File.ReadAllText(rotationLog + ".3") == "older", "Log history rotation lost or reordered history");
         Require(!File.Exists(rotationLog) && File.Exists(rotationLog + ".1"), "Active log did not rotate");
 
-        TestBackendPolicy(assembly);
+        TestBackendPolicy(assembly, data);
         TestAutoVmafResolution(assembly);
         TestHostPopupLayoutFallback(assembly);
         TestHostPopupLayoutAgainstCurrentLakeUi(assembly);
@@ -163,7 +163,7 @@ internal static class Program
         Console.WriteLine("PASS: portable settings/logs, archive cleanup, error classification and FFmpeg priority");
     }
 
-    private static void TestBackendPolicy(Assembly assembly)
+    private static void TestBackendPolicy(Assembly assembly, string data)
     {
         Type Module(string name) => assembly.GetType("VmafxBridge." + name, true)!;
         var scorer = Module("ScorerRun");
@@ -223,7 +223,7 @@ internal static class Program
         Invoke(policy, "ConfigureDeviceEnvironment", legacyCudaStart, cuda, 1, true);
         Require(legacyCudaStart.EnvironmentVariables["CUDA_VISIBLE_DEVICES"] == "1", "Legacy CUDA fallback did not pin the selected GPU through CUDA_VISIBLE_DEVICES");
 
-        var cudaSelectionRoot = Path.Combine(Path.GetTempPath(), "vmafx-cuda-selection-" + Guid.NewGuid().ToString("N"));
+        var cudaSelectionRoot = Path.Combine(data, "cuda-selection-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(cudaSelectionRoot);
         var legacyCudaPath = Path.Combine(cudaSelectionRoot, "vmafx-score-cuda.exe");
         File.WriteAllBytes(legacyCudaPath, Array.Empty<byte>());
@@ -436,29 +436,12 @@ internal static class Program
         File.WriteAllText(envProbe, "test");
         if (createdPluginExe) File.WriteAllText(pluginExe, "test");
 
-        var hostAssembly = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("VmafxBridge.SmokeHost"), AssemblyBuilderAccess.Run);
-        var hostType = hostAssembly.DefineDynamicModule("Main").DefineType("FFmpegFreeUI.设置_v6", TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed);
-        var hostMethod = hostType.DefineMethod("获取FFmpeg进程文件名", MethodAttributes.Public | MethodAttributes.Static, typeof(string), new[] { typeof(int) });
-        hostMethod.DefineParameter(1, ParameterAttributes.Optional | ParameterAttributes.HasDefault, "功能").SetConstant(0);
-        var il = hostMethod.GetILGenerator();
-        il.Emit(OpCodes.Ldstr, hostExe);
-        il.Emit(OpCodes.Ret);
-        var probeMethod = hostType.DefineMethod("获取FFprobe进程文件名", MethodAttributes.Public | MethodAttributes.Static, typeof(string), new[] { typeof(int) });
-        probeMethod.DefineParameter(1, ParameterAttributes.Optional | ParameterAttributes.HasDefault, "功能").SetConstant(0);
-        var probeIl = probeMethod.GetILGenerator();
-        probeIl.Emit(OpCodes.Ldstr, hostProbe);
-        probeIl.Emit(OpCodes.Ret);
-        hostType.CreateType();
-
-        var legacyAssembly = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("VmafxBridge.LegacyHost"), AssemblyBuilderAccess.Run);
-        var legacyType = legacyAssembly.DefineDynamicModule("Main").DefineType("VmafxBridge.LegacyHostApi", TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed);
-        var legacyMethod = legacyType.DefineMethod("GetExecutable", MethodAttributes.Public | MethodAttributes.Static, typeof(string), Type.EmptyTypes);
-        var legacyIl = legacyMethod.GetILGenerator();
-        legacyIl.Emit(OpCodes.Ldstr, hostExe);
-        legacyIl.Emit(OpCodes.Ret);
-        legacyType.CreateType();
+        FFmpegFreeUI.设置_v6.FfmpegPath = hostExe;
+        FFmpegFreeUI.设置_v6.FfprobePath = hostProbe;
+        var legacyType = typeof(LegacyHostApi);
         var invokeHostMethod = scorer.GetMethod("InvokeHostMethod", StaticMembers)!;
-        Require(string.Equals((string)invokeHostMethod.Invoke(null, new object[] { legacyMethod })!, hostExe, StringComparison.Ordinal), "Legacy zero-argument host APIs should remain supported");
+        Require(string.Equals((string)invokeHostMethod.Invoke(null, new object[] { legacyType.GetMethod("GetExecutable")! })!, hostExe, StringComparison.Ordinal),
+                "Legacy zero-argument host APIs should remain supported");
 
         var previousOverride = Environment.GetEnvironmentVariable("VMAFX_FFMPEG");
         var previousProbeOverride = Environment.GetEnvironmentVariable("VMAFX_FFPROBE");
@@ -487,6 +470,8 @@ internal static class Program
         }
         finally
         {
+            FFmpegFreeUI.设置_v6.FfmpegPath = "";
+            FFmpegFreeUI.设置_v6.FfprobePath = "";
             Environment.SetEnvironmentVariable("VMAFX_FFMPEG", previousOverride);
             Environment.SetEnvironmentVariable("VMAFX_FFPROBE", previousProbeOverride);
             Environment.SetEnvironmentVariable("PATH", previousPath);
@@ -498,4 +483,21 @@ internal static class Program
     {
         if (!condition) throw new InvalidOperationException(message);
     }
+}
+
+namespace FFmpegFreeUI
+{
+    internal static class 设置_v6
+    {
+        public static string FfmpegPath = "";
+        public static string FfprobePath = "";
+
+        public static string 获取FFmpeg进程文件名(int 功能 = 0) => FfmpegPath;
+        public static string 获取FFprobe进程文件名(int 功能 = 0) => FfprobePath;
+    }
+}
+
+internal static class LegacyHostApi
+{
+    public static string GetExecutable() => FFmpegFreeUI.设置_v6.FfmpegPath;
 }

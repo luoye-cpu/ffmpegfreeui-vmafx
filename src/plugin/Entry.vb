@@ -9,12 +9,12 @@ Public Class Entry
     Private Shared 注入面板 As Action(Of String, Control)
     Private Shared 宿主注册Vmaf请求 As Action(Of Func(Of String, String))
 
-    Public Shared Sub SetHost_AddCustomWinformPanel(action As Object)
-        注入面板 = TryCast(action, Action(Of String, Control))
+    Public Shared Sub SetHost_AddCustomWinformPanel(action As Action(Of String, Control))
+        注入面板 = action
     End Sub
 
-    Public Shared Sub SetHost_RunVmafScore(action As Object)
-        宿主注册Vmaf请求 = TryCast(action, Action(Of Func(Of String, String)))
+    Public Shared Sub SetHost_RunVmafScore(action As Action(Of Func(Of String, String)))
+        宿主注册Vmaf请求 = action
     End Sub
 
     Public Shared Function HandleHostRequest(requestJson As String) As String

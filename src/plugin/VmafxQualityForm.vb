@@ -192,10 +192,6 @@ Public Class VmafxQualityForm
         MB_检测后端.ForeColor = Color.White
         MB_检测后端.BorderSize = 1
         MB_检测后端.BorderColor = Color.FromArgb(100, 100, 100)
-        Dim 界面缩放 = CDbl(获取Dpi比例())
-        MCB_模型选择.Dock = DockStyle.None
-        MCB_模型选择.Location = New Point(CInt(130 * 界面缩放), CInt(10 * 界面缩放))
-        MCB_模型选择.Size = New Size(CInt(350 * 界面缩放), CInt(32 * 界面缩放))
         绑定文件拖入(Me, False)
         绑定文件拖入(ModernPanel1, False)
         绑定文件拖入(Panel1, True)

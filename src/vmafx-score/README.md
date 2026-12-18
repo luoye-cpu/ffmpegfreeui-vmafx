@@ -18,7 +18,7 @@
 
 HDR-VMAF 在 CUDA 构建下不再强制 CPU。CUDA 零拷贝路径在设备侧把 10-bit P010 PQ/BT.2020 转成模型要求的 16-bit ICtCp，并按模型显示尺寸缩放（4K → 1080 也在 GPU）；普通 CUDA 构建仍走“主机 zimg 转换 → 上传设备池”。HIP/SYCL 构建现在也启用 GPU 特征路径（`use_gpu = !gpu_off`），输入 10-bit 主机帧由 VMAFx 转成模型 target 后上传设备。
 
-CUDA 零拷贝路径默认按 Netflix HDR-VMAF 的 format-agnostic 语义走 base-HDR：在 decoded frame、packet 和 coded side data 三处移除 Dolby Vision RPU / HDR10+ 动态元数据，只评基础 HDR10 像素；静态 mastering display / MaxCLL/MaxFALL 保留用于诊断。DoVi profile 5 没有 HDR10 base layer，会被明确拒绝；profile 7/8 允许剥离后评分。需要旧的完整动态报告时加 `--keep-dynamic-hdr`。设计见 [`docs/hdr-metadata.md`](../../docs/hdr-metadata.md)。
+CUDA 零拷贝路径默认按 Netflix HDR-VMAF 的 format-agnostic 语义走 base-HDR：在 decoded frame、packet 和 coded side data 三处移除 Dolby Vision RPU / HDR10+ 动态元数据；静态 mastering display / MaxCLL/MaxFALL 保留用于诊断。DoVi profile 5 不再被拒绝，按解码出的像素评分（其分数不代表 HDR10 兼容交付质量）；profile 7/8 按 base-HDR 评分。需要旧的完整动态报告时加 `--keep-dynamic-hdr`。设计见 [`docs/hdr-metadata.md`](../../docs/hdr-metadata.md)。
 
 ## 依赖
 

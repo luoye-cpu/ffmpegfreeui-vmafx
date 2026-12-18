@@ -79,21 +79,22 @@ The results below were measured on the earlier 6.6.5 host and are not evidence o
 - HDR-VMAF 3d0h, CUDA + RTX 4060: 320x180 10-bit PQ same-source `mean=100.000000`, blurred `0.000000`; 1920x1080 24 frames `mean=99.921276`; all report `backend=cuda`.
 - HDR-VMAF zero-copy, CUDA + RTX 4060: 1920x1080 10-bit PQ same-source `mean=99.999460`; blurred pair `mean=19.062837` vs host pipe `19.105843` (Δ0.043); 320x180 -> 1920x1080 and 3840x2160 -> 1920x1080 both stay on `decode=cuda`.
 - HIP: no AMD GPU on the test machine; UI reports no device. Real HIP hardware is still unverified.
-- SYCL: `--list-devices` / `--device` selection is wired; real Intel SYCL scoring is unverified.
+- SYCL: `--list-devices` / `--device` selection is wired. On 2026-12-19 the rebuilt 0.3.0 scorer enumerated an Intel RaptorLake-S integrated GPU and completed a 4-frame 854x480 8-bit raw same-source score (`backend=sycl`, `mean=100.000000`). This verifies the scorer launch and device path, not the complete 3FUI page/real-media acceptance.
 - Intel low-load mode: Intel D3D11VA and software frame hashes and 8/10-bit scores match; QSV availability depends on FFmpeg build, driver and hardware.
 
 ## Current scorer hardware verification (2026-12-17)
 
-Using the staged runtime built on 2026-12-03 08:30 (CUDA zero-copy) / 08:58 (SYCL), with an RTX 4060 Laptop GPU and Intel RaptorLake-S integrated GPU:
+Using the staged runtime built on 2026-12-03 08:30 (CUDA zero-copy) / 08:58 (SYCL), with an RTX 4060 Laptop GPU and Intel RaptorLake-S integrated GPU. The 0.3.0 rebuilt scorer was also checked on 2026-12-19:
 
 - CUDA: `--list-devices` found the RTX 4060; HDR two-frame `--decode cuda` score completed with `backend=cuda`, `decode=cuda`, `mean=100.000000`.
 - SYCL: `--list-devices` found the Intel GPU; `--device 0` scored a 15-frame VMAF sample with `backend=sycl`, `mean=85.323817`.
+- SYCL (0.3.0 rebuild): `--list-devices` found the same Intel GPU; a 4-frame raw same-source sample scored `backend=sycl`, `mean=100.000000`.
 - The zero-copy executable imports `avcodec-63.dll`, `avformat-63.dll` and `avutil-61.dll`; these FFmpeg 8 shared DLLs are not bundled. The plugin prepends the directory of its resolved `ffmpeg.exe` to the scorer's `PATH`. The host's FFmpeg 8 shared DLLs (FFmpegFreeUI 6.6.10, `C:\图吧工具箱\ffmpeg`) are MinGW builds whose own `libstdc++-6.dll` / `libgcc_s_seh-1.dll` / `libwinpthread-1.dll` dependencies resolve from the scorer's application directory first; a bundled runtime from an older toolchain caused Windows status `0xC0000139` (entry point not found) and a silent fallback to the legacy CUDA scorer. `build.ps1 -FfmpegRuntimeDir` now stages the host's own MinGW runtime trio over the bundled one; with that, the packaged zero-copy scorer enumerated the RTX 4060 and completed a two-frame HDR self-score (`decode=cuda`, `mean=100.000000`) against the host's `ffmpeg.exe`/`ffprobe.exe`.
 
 ## Limits
 
 - HDR-VMAF on CUDA zero-copy converts 10-bit P010 to the model's 16-bit ICtCp on the device. The scaled path uses a bilinear luma filter; the host zimg path uses Lanczos (downscale) / bicubic (upscale), so 4K -> 1080 self-scores around 99.75 rather than 100. Same-size HDR and all SDR paths match the host path closely.
-- HDR-VMAF on HIP/SYCL now enables the GPU feature path (`use_gpu = !gpu_off`); the 10-bit host picture is converted to the model target by VMAFx and uploaded to the backend's device pool. Real AMD/Intel hardware validation is still pending.
+- HDR-VMAF on HIP/SYCL now enables the GPU feature path (`use_gpu = !gpu_off`); the 10-bit host picture is converted to the model target by VMAFx and uploaded to the backend's device pool. The SDR SYCL device path was verified with the rebuilt scorer; real AMD HIP and Intel SYCL HDR/real-media acceptance remain pending.
 - HDR dynamic metadata (Dolby Vision RPU, HDR10+, mastering display, MaxCLL/MaxFALL) is reported by the CUDA zero-copy build as a separate metadata-fidelity score; it does not change the VMAF score unless a future explicit penalty option is enabled. The pipe path cannot see frame side data.
 - HDR/SDR mixed-transfer comparisons are rejected instead of producing a meaningless score. HLG is rejected for HDR-VMAF v1.1.8.
 - The plugin does not bundle FFmpeg. PSNR/SSIM/XPSNR and video decoding require a working `ffmpeg.exe` / `ffprobe.exe`.

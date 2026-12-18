@@ -6,7 +6,7 @@ HDR-VMAF 是 format-agnostic 的信号质量指标：模型只接收固定颜色
 
 因此本项目的 HDR 模型默认采用 **base-HDR** 评分语义：
 
-1. 只评基础 HDR10 像素。动态元数据在进入 VMAFx 前被移除，不参与 VMAF，也不参与默认的元数据保真报告。
+1. 对有 HDR10 兼容 base layer 的输入，按基础 HDR 像素评分；DoVi profile 5 不拒绝，按解码出的像素评分，但结果不代表 HDR10 兼容交付质量。动态元数据不参与 VMAF 或默认的元数据保真报告。
 2. 静态 mastering display / MaxCLL/MaxFALL 保留。它们不改变像素，但仍是诊断 HDR 交付信息的有用字段。
 3. 不再把 DoVi/HDR10+ 动态元数据差异折算成评分维度。需要旧行为时用 `--keep-dynamic-hdr` 显式打开诊断模式。
 
@@ -14,7 +14,7 @@ HDR-VMAF 是 format-agnostic 的信号质量指标：模型只接收固定颜色
 
 ## 默认 base-HDR 策略
 
-`vmafx-score 0.2.3` 起，HDR 模型默认进入 `base-hdr`：
+`vmafx-score 0.2.3` 起，HDR 模型默认进入 `base-hdr`；后续版本允许 DoVi profile 5 按解码像素评分：
 
 - `ScoreOptions.keep_dynamic_hdr` 默认 `false`。
 - 零拷贝 CUDA 路径在 `hdr_model && !keep_dynamic_hdr` 时启用剥离。
@@ -32,14 +32,7 @@ HDR-VMAF 是 format-agnostic 的信号质量指标：模型只接收固定颜色
 
 ### Dolby Vision profile 5
 
-Profile 5 没有 HDR10 base layer，剥离 RPU 后不能当作基础 HDR10 流评分。评分器会明确拒绝：
-
-```text
-Dolby Vision profile 5 has no HDR10 base layer; reference cannot be tested as a basic
-HDR10 stream. Use a profile 7/8 HDR10-compatible source or a plain HDR10 encode.
-```
-
-Profile 7/8 有 HDR10 兼容 base layer，允许剥离动态元数据后按 base HDR10 评分。Profile 5 的拒绝发生在解码前；如果容器只在首帧 side data 暴露 profile，零拷贝路径会在首帧解码后再检查一次 decoder 读到的 `vdr_rpu_profile`。
+Profile 5 没有 HDR10 base layer。评分器不因 `dv_profile=5` 拒绝任务；只要输入能解码，就按实际解码出的像素评分，不代表 HDR10 兼容交付质量。独立运行 `vmafx-score probe` 会输出 `dovi.profile=5`；3FUI 质量评测页不额外探测或标注 Dolby Vision profile，沿用现有 HDR-VMAF 流程。Profile 7/8 有 HDR10 兼容 base layer，按 base HDR10 评分。
 
 ## 探测与定位
 
@@ -65,11 +58,11 @@ ffprobe -v error -select_streams v:0 -read_intervals %+#1 \
 }
 ```
 
-这让“为什么被拒绝/为什么没有动态报告”可以直接在探测阶段定位，而不必先跑完整评分。
+这让“为什么没有动态报告”或“这个文件是不是 P5”可以直接在探测阶段定位，而不必先跑完整评分。
 
 ## pipe 路径
 
-pipe 路径只把 YUV 通过 stdout 传给评分器，`AVFrame` side data 在进程边界丢失，因此没有可剥离的动态元数据。它仍然执行 DoVi profile 探测，防止 profile 5 被误当作 HDR10：
+pipe 路径只把 YUV 通过 stdout 传给评分器，`AVFrame` side data 在进程边界丢失，因此没有可剥离的动态元数据。它不再拒绝 DoVi profile 5；`hdr_base` 只表示评分语义：
 
 ```json
 "hdr_base": true,
@@ -160,7 +153,7 @@ metadata\_score = 100 \times (1 - \mathrm{clamp}(E,0,1))
 
 ## 限制
 
-- 真实 DoVi profile 5/7/8 与 HDR10+ 样本仍需要硬件/片源验证；当前用构造的 ffprobe side data 验证了 profile 5 拒绝和首帧回退解析，普通 HDR10 回归确认 base 模式不改变现有分数。
-- `AV_PKT_DATA_DOVI_CONF` 移除针对的是 base layer 解码；如果某个 decoder 依赖该配置做非 base layer 处理，需要单独验证。profile 5 已在进入该路径前拒绝。
+- 真实 DoVi profile 5/7/8 与 HDR10+ 样本仍需要硬件/片源验证；当前用构造的 ffprobe side data 验证了 P5 探测与首帧回退解析，并确认不再因 P5 拒绝评分；普通 HDR10 回归确认 base 模式不改变现有分数。
+- `AV_PKT_DATA_DOVI_CONF` 移除针对的是 base layer 解码；如果某个 decoder 依赖该配置做非 base layer 处理，需要单独验证。profile 5 不再在进入该路径前被拒绝。
 - 图片模式没有动态帧序列；图片的 `mdcv` / `clli` / `dvcC` 解析仍按 [`images.md`](images.md) 的静态报告处理。
 - 不做“元数据感知色调映射”。需要播放端观感时，应在未来增加可选的 render-aware 预处理，并明确标注分数语义。

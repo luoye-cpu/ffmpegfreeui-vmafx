@@ -847,9 +847,9 @@ static DoviProbe parse_dovi_probe_flat(const std::string &flat)
     return d;
 }
 
-// Fast probe used only when HDR base mode is active.  Stream side data is
-// normally enough for MP4/MKV; the one-frame fallback covers containers that
-// only expose the RPU header after decoding.
+// Probe DoVi profile metadata for reporting. Stream side data is normally
+// enough for MP4/MKV; the one-frame fallback covers containers that only
+// expose the RPU header after decoding.
 static DoviProbe probe_dovi_profile(const std::wstring &ffprobe, const std::wstring &path)
 {
     const std::wstring base = quote_arg(ffprobe) +
@@ -871,15 +871,6 @@ static DoviProbe probe_dovi_profile(const std::wstring &ffprobe, const std::wstr
     } catch (...) {
         return {};
     }
-}
-
-static void reject_dovi_profile5(int profile, const char *side)
-{
-    if (profile != 5) return;
-    throw std::runtime_error(
-        std::string("Dolby Vision profile 5 has no HDR10 base layer; ") + side +
-        " cannot be tested as a basic HDR10 stream. Use a profile 7/8 HDR10-compatible "
-        "source or a plain HDR10 encode.");
 }
 
 struct ImageHdrSummary {
@@ -2654,13 +2645,8 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
     const bool hdr_model = model_is_hdr(model_json);
     // Base-HDR policy: Netflix HDR-VMAF scores the signal, not display mapping.
     // For HDR models remove dynamic metadata before VMAFx sees the frames.
+    // DoVi profile metadata does not gate scoring; the standalone probe command reports it.
     const bool base_hdr = hdr_model && !opt.keep_dynamic_hdr;
-    if (base_hdr) {
-        const DoviProbe ref_dv = probe_dovi_profile(ffprobe, opt.ref);
-        const DoviProbe dist_dv = probe_dovi_profile(ffprobe, opt.dist);
-        reject_dovi_profile5(ref_dv.profile, "reference");
-        reject_dovi_profile5(dist_dv.profile, "distorted");
-    }
 
     // The HDR-VMAF conversion_target is a 16-bit ICtCp picture.  On the CUDA
     // zero-copy path we can reach it without a host round trip when the decoded
@@ -2760,10 +2746,6 @@ static int do_score_cuda_zero(const ScoreOptions &opt)
     if (hdr_zero_copy) {
         validate_hdr_p010_frame(rf);
         validate_hdr_p010_frame(df);
-    }
-    if (base_hdr) {
-        reject_dovi_profile5(session.ref.dovi_profile(), "reference");
-        reject_dovi_profile5(session.dist.dovi_profile(), "distorted");
     }
     meta_summary.observe(rf, df);
     try {
@@ -3068,12 +3050,6 @@ static int do_score_pipe(const ScoreOptions &opt, const char *decode_name,
     const bool hdr_model = model_is_hdr(model_json);
     const bool image = opt.image;
     const bool base_hdr = hdr_model && !opt.keep_dynamic_hdr;
-    if (base_hdr && !image && !opt.raw) {
-        const DoviProbe ref_dv = probe_dovi_profile(ffprobe, opt.ref);
-        const DoviProbe dist_dv = probe_dovi_profile(ffprobe, opt.dist);
-        reject_dovi_profile5(ref_dv.profile, "reference");
-        reject_dovi_profile5(dist_dv.profile, "distorted");
-    }
     if (image) {
         if (ref_info.animated || dist_info.animated)
             throw std::runtime_error(

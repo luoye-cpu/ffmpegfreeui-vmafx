@@ -18,7 +18,7 @@
 - 新增“核显低负载（Intel 硬解 + CPU 计算）”选项：自动尝试 QSV、D3D11VA、软件解码；结果提示显示实际解码路径及回退情况。评分器遇到硬解中断会重新启动软件解码，不会混合部分硬解帧与重跑帧。
 - 插件和安装器程序集版本统一为 `0.3.0`；评分器 `--version` 也报告 `0.3.0`。
 - Intel D3D11VA 与软件解码的帧哈希、8/10-bit 评分一致性已验证；自动解码与故障回退覆盖见 [`BUILD.md`](BUILD.md)。
-- 此维护记录不代表已生成或签署新的发布包；本仓库当前构建仍不自动签名。
+- 此维护记录不代表已签署新的发布包。2026-12-19 已生成 Standard/Full 本地发布产物并在 FFmpegFreeUI 6.6.10 宿主目录完成插件替换；插件和安装器暂不签名，AMD HIP 因无硬件未做真实评分验收。
 
 ## Authenticode 签名
 
@@ -80,7 +80,7 @@ signtool verify /pa /all /v $installer
 - HDR-VMAF 3d0h + CUDA：320x180 10-bit PQ 同源 `100.000000`、模糊 `0.000000`；1920x1080 24 帧同源 `99.921276`；均返回 `backend=cuda`，GPU 利用率 39–62%。
 - HDR-VMAF 页面：显式选择 `hdr_vmaf_v1.1.8_3d0h` 后，VMAF 结果 `100.000`，日志显示“评分后端：N卡（NVIDIA CUDA）”，顶部标签变为“实际评分：N卡（NVIDIA CUDA）”。
 - AMD HIP：本机无 AMD GPU，UI 正确提示未检测到设备。
-- Intel SYCL：设备选择逻辑已接好，未在 Intel GPU 上实测。另已验证 Intel D3D11VA 硬解与软件解码的帧哈希、8/10-bit 评分一致性；QSV 是否可用取决于 FFmpeg 构建、驱动和设备。
+- Intel SYCL：2026-12-19 在 Intel(R) RaptorLake-S Mobile Graphics Controller 上成功枚举 Level Zero 设备，并完成 854x480、8-bit、4 帧 raw 同源评分；CPU/CUDA/SYCL 的均分均为 100.000。该结果验证 scorer 可运行及设备枚举，不替代完整宿主页面/真实媒体解码验收。Intel D3D11VA 硬解与软件解码的帧哈希、8/10-bit 评分一致性也已验证；QSV 是否可用取决于 FFmpeg 构建、驱动和设备。
 
 ## 限制
 
