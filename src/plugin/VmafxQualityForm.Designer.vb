@@ -32,7 +32,7 @@ Partial Class VmafxQualityForm
         Dim ListColumn5 As LakeUI.UltraDetailListView.ListColumn = New LakeUI.UltraDetailListView.ListColumn()
         ModernPanel1 = New LakeUI.ModernPanel()
         Panel0 = New LakeUI.ModernPanel()
-        TLP_加速 = New TableLayoutPanel()
+        Panel_加速行 = New LakeUI.ModernPanel()
         HtmlColorLabel_加速后端 = New LakeUI.HtmlColorLabel()
         MCB_加速后端 = New LakeUI.ModernComboBox()
         JustEmptyControl_加速 = New LakeUI.JustEmptyControl()
@@ -88,7 +88,7 @@ Partial Class VmafxQualityForm
         MB_添加对比视频 = New LakeUI.ModernButton()
         ModernPanel1.SuspendLayout()
         Panel0.SuspendLayout()
-        TLP_加速.SuspendLayout()
+        Panel_加速行.SuspendLayout()
         Panel6.SuspendLayout()
         Panel4.SuspendLayout()
         Panel5.SuspendLayout()
@@ -125,7 +125,7 @@ Partial Class VmafxQualityForm
         Panel0.BackColor1 = Color.Transparent
         Panel0.BorderSize = 0
         Panel0.Controls.Add(HtmlColorLabel_加速提示)
-        Panel0.Controls.Add(TLP_加速)
+        Panel0.Controls.Add(Panel_加速行)
         Panel0.Dock = DockStyle.Top
         Panel0.Location = New Point(20, 20)
         Panel0.Name = "Panel0"
@@ -133,36 +133,31 @@ Partial Class VmafxQualityForm
         Panel0.Size = New Size(777, 58)
         Panel0.TabIndex = 30
         ' 
-        ' TLP_加速
+        ' Panel_加速行
         ' 
-        TLP_加速.BackColor = Color.Transparent
-        TLP_加速.ColumnCount = 6
-        TLP_加速.ColumnStyles.Add(New ColumnStyle(SizeType.Absolute, 110.0F))
-        TLP_加速.ColumnStyles.Add(New ColumnStyle(SizeType.Absolute, 190.0F))
-        TLP_加速.ColumnStyles.Add(New ColumnStyle(SizeType.Absolute, 10.0F))
-        TLP_加速.ColumnStyles.Add(New ColumnStyle(SizeType.Absolute, 60.0F))
-        TLP_加速.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0F))
-        TLP_加速.ColumnStyles.Add(New ColumnStyle(SizeType.Absolute, 84.0F))
-        TLP_加速.Controls.Add(HtmlColorLabel_加速后端, 0, 0)
-        TLP_加速.Controls.Add(MCB_加速后端, 1, 0)
-        TLP_加速.Controls.Add(JustEmptyControl_加速, 2, 0)
-        TLP_加速.Controls.Add(HtmlColorLabel_显卡, 3, 0)
-        TLP_加速.Controls.Add(MCB_显卡, 4, 0)
-        TLP_加速.Controls.Add(MB_检测后端, 5, 0)
-        TLP_加速.Dock = DockStyle.Top
-        TLP_加速.Location = New Point(0, 4)
-        TLP_加速.Margin = New Padding(0)
-        TLP_加速.Name = "TLP_加速"
-        TLP_加速.RowCount = 1
-        TLP_加速.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0F))
-        TLP_加速.Size = New Size(777, 34)
-        TLP_加速.TabIndex = 0
+        ' 不使用 TableLayoutPanel：标准 WinForms 透明容器在 LakeUI GPU 面板上
+        ' 会把未覆盖的单元格边距绘制成黑线。这里用透明 LakeUI 面板 + 绝对定位/锚点。
+        Panel_加速行.BackColor = Color.Transparent
+        Panel_加速行.BackColor1 = Color.Transparent
+        Panel_加速行.BorderSize = 0
+        Panel_加速行.Controls.Add(HtmlColorLabel_加速后端)
+        Panel_加速行.Controls.Add(MCB_加速后端)
+        Panel_加速行.Controls.Add(JustEmptyControl_加速)
+        Panel_加速行.Controls.Add(HtmlColorLabel_显卡)
+        Panel_加速行.Controls.Add(MCB_显卡)
+        Panel_加速行.Controls.Add(MB_检测后端)
+        Panel_加速行.Dock = DockStyle.Top
+        Panel_加速行.Location = New Point(0, 4)
+        Panel_加速行.Margin = New Padding(0)
+        Panel_加速行.Name = "Panel_加速行"
+        Panel_加速行.Size = New Size(777, 34)
+        Panel_加速行.TabIndex = 0
         ' 
         ' HtmlColorLabel_加速后端
         ' 
+        HtmlColorLabel_加速后端.Anchor = AnchorStyles.Top Or AnchorStyles.Left
         HtmlColorLabel_加速后端.AutoSizeMode = AutoSizeMode.GrowAndShrink
-        HtmlColorLabel_加速后端.Dock = DockStyle.Fill
-        HtmlColorLabel_加速后端.Margin = New Padding(2)
+        HtmlColorLabel_加速后端.Location = New Point(2, 2)
         HtmlColorLabel_加速后端.Name = "HtmlColorLabel_加速后端"
         HtmlColorLabel_加速后端.Size = New Size(106, 30)
         HtmlColorLabel_加速后端.TabIndex = 0
@@ -171,10 +166,10 @@ Partial Class VmafxQualityForm
         ' 
         ' MCB_加速后端
         ' 
+        MCB_加速后端.Anchor = AnchorStyles.Top Or AnchorStyles.Left
         MCB_加速后端.BackColor1 = Color.FromArgb(CByte(40), CByte(220), CByte(220), CByte(220))
         MCB_加速后端.BorderRadius = 10
         MCB_加速后端.BorderSize = 0
-        MCB_加速后端.Dock = DockStyle.Fill
         MCB_加速后端.DropDownBackdropBlurPasses = 2
         MCB_加速后端.DropDownBackdropBlurRadius = 30
         MCB_加速后端.DropDownBackdropMode = LakeUI.PopupBackdropMode.Auto
@@ -184,7 +179,7 @@ Partial Class VmafxQualityForm
         MCB_加速后端.DropDownSelectedColor = Color.FromArgb(CByte(40), CByte(220), CByte(220), CByte(220))
         MCB_加速后端.DropDownSelectedForeColor = Color.White
         MCB_加速后端.HoverBackColor1 = Color.FromArgb(CByte(60), CByte(220), CByte(220), CByte(220))
-        MCB_加速后端.Margin = New Padding(2)
+        MCB_加速后端.Location = New Point(112, 2)
         MCB_加速后端.Name = "MCB_加速后端"
         MCB_加速后端.Padding = New Padding(10, 0, 10, 0)
         MCB_加速后端.SelectionColor = Color.FromArgb(CByte(40), CByte(220), CByte(220), CByte(220))
@@ -197,16 +192,17 @@ Partial Class VmafxQualityForm
         ' 
         ' JustEmptyControl_加速
         ' 
-        JustEmptyControl_加速.Dock = DockStyle.Fill
+        JustEmptyControl_加速.Anchor = AnchorStyles.Top Or AnchorStyles.Left
+        JustEmptyControl_加速.Location = New Point(302, 2)
         JustEmptyControl_加速.Name = "JustEmptyControl_加速"
-        JustEmptyControl_加速.Size = New Size(10, 30)
+        JustEmptyControl_加速.Size = New Size(6, 30)
         JustEmptyControl_加速.TabIndex = 2
         ' 
         ' HtmlColorLabel_显卡
         ' 
+        HtmlColorLabel_显卡.Anchor = AnchorStyles.Top Or AnchorStyles.Left
         HtmlColorLabel_显卡.AutoSizeMode = AutoSizeMode.GrowAndShrink
-        HtmlColorLabel_显卡.Dock = DockStyle.Fill
-        HtmlColorLabel_显卡.Margin = New Padding(2)
+        HtmlColorLabel_显卡.Location = New Point(312, 2)
         HtmlColorLabel_显卡.Name = "HtmlColorLabel_显卡"
         HtmlColorLabel_显卡.Size = New Size(56, 30)
         HtmlColorLabel_显卡.TabIndex = 3
@@ -215,10 +211,10 @@ Partial Class VmafxQualityForm
         ' 
         ' MCB_显卡
         ' 
+        MCB_显卡.Anchor = AnchorStyles.Top Or AnchorStyles.Left Or AnchorStyles.Right
         MCB_显卡.BackColor1 = Color.FromArgb(CByte(40), CByte(220), CByte(220), CByte(220))
         MCB_显卡.BorderRadius = 10
         MCB_显卡.BorderSize = 0
-        MCB_显卡.Dock = DockStyle.Fill
         MCB_显卡.DropDownBackdropBlurPasses = 2
         MCB_显卡.DropDownBackdropBlurRadius = 30
         MCB_显卡.DropDownBackdropMode = LakeUI.PopupBackdropMode.Auto
@@ -228,11 +224,11 @@ Partial Class VmafxQualityForm
         MCB_显卡.DropDownSelectedColor = Color.FromArgb(CByte(40), CByte(220), CByte(220), CByte(220))
         MCB_显卡.DropDownSelectedForeColor = Color.White
         MCB_显卡.HoverBackColor1 = Color.FromArgb(CByte(60), CByte(220), CByte(220), CByte(220))
-        MCB_显卡.Margin = New Padding(2)
+        MCB_显卡.Location = New Point(372, 2)
         MCB_显卡.Name = "MCB_显卡"
         MCB_显卡.Padding = New Padding(10, 0, 10, 0)
         MCB_显卡.SelectionColor = Color.FromArgb(CByte(40), CByte(220), CByte(220), CByte(220))
-        MCB_显卡.Size = New Size(313, 30)
+        MCB_显卡.Size = New Size(319, 30)
         MCB_显卡.TabIndex = 4
         MCB_显卡.ToolTipGap = -1
         MCB_显卡.ToolTipMaxWidth = 350
@@ -241,12 +237,12 @@ Partial Class VmafxQualityForm
         ' 
         ' MB_检测后端
         ' 
+        MB_检测后端.Anchor = AnchorStyles.Top Or AnchorStyles.Right
         MB_检测后端.BackColor1 = Color.FromArgb(CByte(40), CByte(220), CByte(220), CByte(220))
         MB_检测后端.BorderRadius = 10
         MB_检测后端.BorderSize = 0
-        MB_检测后端.Dock = DockStyle.Fill
         MB_检测后端.HoverBackColor1 = Color.FromArgb(CByte(60), CByte(220), CByte(220), CByte(220))
-        MB_检测后端.Margin = New Padding(2)
+        MB_检测后端.Location = New Point(695, 2)
         MB_检测后端.Name = "MB_检测后端"
         MB_检测后端.PressedBackColor1 = Color.FromArgb(CByte(80), CByte(220), CByte(220), CByte(220))
         MB_检测后端.Size = New Size(80, 30)
@@ -987,7 +983,7 @@ Partial Class VmafxQualityForm
         ModernPanel1.ResumeLayout(False)
         ModernPanel1.PerformLayout()
         Panel0.ResumeLayout(False)
-        TLP_加速.ResumeLayout(False)
+        Panel_加速行.ResumeLayout(False)
         Panel6.ResumeLayout(False)
         Panel4.ResumeLayout(False)
         Panel5.ResumeLayout(False)
@@ -1000,7 +996,7 @@ Partial Class VmafxQualityForm
 
     Friend WithEvents ModernPanel1 As LakeUI.ModernPanel
     Friend WithEvents Panel0 As LakeUI.ModernPanel
-    Friend WithEvents TLP_加速 As System.Windows.Forms.TableLayoutPanel
+    Friend WithEvents Panel_加速行 As LakeUI.ModernPanel
     Friend WithEvents HtmlColorLabel_加速后端 As LakeUI.HtmlColorLabel
     Friend WithEvents MCB_加速后端 As LakeUI.ModernComboBox
     Friend WithEvents JustEmptyControl_加速 As LakeUI.JustEmptyControl

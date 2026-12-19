@@ -161,7 +161,7 @@ Public Module BridgeTheme
     Private _hostType As Type
     Private _hostChecked As Boolean
     Private _subscribed As Boolean
-    Private _hostHandler As EventHandler
+    Private _hostHandler As [Delegate]
     Private _hostHandlerTarget As Object
 
     Private Function 获取宿主主题类型() As Type
@@ -233,16 +233,36 @@ Public Module BridgeTheme
         form.ForeColor = Color.Silver
     End Sub
 
+    Private Sub 宿主主题更改回调(sender As Object, e As EventArgs)
+        RaiseEvent 主题已更改(sender, e)
+    End Sub
+
+    Private Sub 宿主主题更改回调无参()
+        RaiseEvent 主题已更改(Nothing, EventArgs.Empty)
+    End Sub
+
     Private Sub 确保订阅宿主主题(host As Type)
         If _subscribed OrElse host Is Nothing Then Exit Sub
         Try
             Dim ev = host.GetEvent("主题已更改", BindingFlags.Public Or BindingFlags.Static)
             If ev Is Nothing Then Exit Sub
-            If _hostHandler Is Nothing Then
-                _hostHandler = Sub(sender As Object, e As EventArgs)
-                                  RaiseEvent 主题已更改(sender, e)
-                              End Sub
-            End If
+            Dim handlerType = ev.EventHandlerType
+            Dim invoke = handlerType?.GetMethod("Invoke")
+            If invoke Is Nothing Then Exit Sub
+            Dim callbackMethod As MethodInfo
+            Select Case invoke.GetParameters().Length
+                Case 0
+                    callbackMethod = GetType(BridgeTheme).GetMethod(NameOf(宿主主题更改回调无参), BindingFlags.NonPublic Or BindingFlags.Static)
+                Case 2
+                    callbackMethod = GetType(BridgeTheme).GetMethod(NameOf(宿主主题更改回调), BindingFlags.NonPublic Or BindingFlags.Static)
+                Case Else
+                    ScorerLog.Write("WARN", $"订阅宿主主题已更改事件失败：不支持的委托签名 {handlerType.FullName}", Nothing)
+                    Exit Sub
+            End Select
+            If callbackMethod Is Nothing Then Exit Sub
+            ' 宿主的 VB 事件委托类型（界面主题_v6+主题已更改EventHandler）
+            ' 与 System.EventHandler 不是同一类型，必须创建匹配委托类型的实例。
+            _hostHandler = [Delegate].CreateDelegate(handlerType, callbackMethod)
             Dim target As Object = Nothing
             If Not ev.AddMethod.IsStatic Then
                 Dim prop = host.GetProperty("实例对象", BindingFlags.Public Or BindingFlags.Static)

@@ -23,8 +23,12 @@ Public Class Entry
 
     Public Shared Sub Entry()
         Try
+            ' 像原生 3FUI 页面一样把嵌入窗体直接交给 LakeUI 作为 BoundControl：
+            ' 宿主会在首次显示时完成 TopLevel=False 与 DPI 基准接管，不能再用
+            ' AutoScaleMode=None 的 UserControl 包裹（会绕过 LakeUI 的原生 DPI 接管路径）。
+            Dim page As New VmafxQualityForm()
             If 注入面板 IsNot Nothing Then
-                注入面板("VMAFx 评测", New VmafxQualityPanel())
+                注入面板("VMAFx 评测", page)
             End If
             ' 宿主若提供 VMAF 评分回调（扩展宿主），同时注册纯数据评分后端；官方宿主不会注入，保持兼容。
             宿主注册Vmaf请求?.Invoke(AddressOf VmafxHostApi.Handle)
